@@ -20,7 +20,7 @@ import type {
   RecordRow,
   RecordValue,
 } from '@otis/contracts';
-import { validateRecordEdit, validateRecordsContext } from '@otis/contracts';
+import { currencyFractionDigits, quoteMajorUnits, validateRecordEdit, validateRecordsContext } from '@otis/contracts';
 import type { RecordsContext } from '@otis/contracts';
 import {
   clearRecordsDraft,
@@ -47,8 +47,13 @@ export interface DraftGroup {
 export interface ConflictInfo {
   opId: string | null;
   message: string;
+  columnId?: string;
+  rowRef?: RecordRef;
+  yourValue?: RecordValue;
   currentValue?: RecordValue;
+  currentDisplay?: string;
   currentToken?: string;
+  updatedAt?: string;
 }
 
 export interface SaveManifest {
@@ -97,9 +102,13 @@ export function displayValue(value: RecordValue): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (typeof value === 'object') {
     if ('amount' in value && 'currency' in value) {
-      const amount = (value as { amount: number }).amount;
-      const currency = String((value as { currency: string }).currency);
-      return `${currency} ${(amount / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const amount = Number((value as { amount: number }).amount);
+      const currency = String((value as { currency: string }).currency).toUpperCase();
+      if (Number.isFinite(amount) && currency) {
+        const digits = currencyFractionDigits(currency);
+        const major = quoteMajorUnits(amount, currency);
+        return `${currency} ${major.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
+      }
     }
     if ('local_date' in value) return String((value as { local_date: string }).local_date);
     if ('instant' in value) return String((value as { instant: string }).instant).slice(0, 16).replace('T', ' ');
@@ -114,12 +123,12 @@ export function displayValue(value: RecordValue): string {
 }
 
 function valuesEqual(a: RecordValue, b: RecordValue): boolean {
-  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
-}
-
-function baseCellOf(base: RecordsBase, rowId: string, columnId: string): RecordCell | null {
-  const row = base.rows.find((r) => r.id === rowId);
-  return row?.record_cells?.[columnId] ?? null;
+  if (a === b) return true;
+  const na = a ?? null;
+  const nb = b ?? null;
+  if (na === nb) return true;
+  if (typeof na !== 'object' || typeof nb !== 'object' || na === null || nb === null) return false;
+  return JSON.stringify(na) === JSON.stringify(nb);
 }
 
 function opTargetsRow(op: RecordEdit, rowId: string): boolean {
@@ -142,26 +151,69 @@ function opTargetsRow(op: RecordEdit, rowId: string): boolean {
 /**
  * Pure overlay: base rows/columns plus the op log. Unknown op targets are
  * ignored for display (the server rejects them honestly at save).
+ * Uses lazy copy-on-write so single-cell edits only clone the touched row.
  */
 export function applyOpsToBase(
   base: RecordsBase,
   ops: RecordEdit[],
 ): { rows: OverlayRow[]; columns: RecordColumn[]; removedIds: Set<string>; pendingLists: Array<{ id: string; name: string; source_kind: string }> } {
+  if (ops.length === 0) {
+    return {
+      rows: base.rows,
+      columns: base.columns,
+      removedIds: new Set<string>(),
+      pendingLists: base.lists ?? [],
+    };
+  }
+
+  const baseRowMap = new Map<string, RecordRow>();
   const rows = new Map<string, OverlayRow>();
-  for (const row of base.rows) rows.set(row.id, { ...row });
-  let columns = [...base.columns];
+  for (const row of base.rows) {
+    baseRowMap.set(row.id, row);
+    rows.set(row.id, row);
+  }
+  let columns = base.columns;
+  let columnsCloned = false;
+  const ensureColumns = (): RecordColumn[] => {
+    if (!columnsCloned) {
+      columns = [...base.columns];
+      columnsCloned = true;
+    }
+    return columns;
+  };
+
   const removedIds = new Set<string>();
   const createdOrder: string[] = [];
-  const pendingLists = [...(base.lists ?? [])];
+  let pendingLists = base.lists ?? [];
+  let listsCloned = false;
+  const ensureLists = (): Array<{ id: string; name: string; source_kind: string }> => {
+    if (!listsCloned) {
+      pendingLists = (base.lists ?? []).map((l) => ({ ...l }));
+      listsCloned = true;
+    }
+    return pendingLists;
+  };
+
+  const getMutableRow = (rowId: string): OverlayRow | null => {
+    if (removedIds.has(rowId)) return null;
+    const current = rows.get(rowId);
+    if (!current) return null;
+    if (current === baseRowMap.get(rowId)) {
+      const cloned: OverlayRow = { ...current };
+      rows.set(rowId, cloned);
+      return cloned;
+    }
+    return current;
+  };
 
   for (const op of ops) {
     switch (op.op) {
       case 'cell.set': {
-        const row = rows.get(op.row_ref.id);
-        if (!row || removedIds.has(row.id)) break;
+        const row = getMutableRow(op.row_ref.id);
+        if (!row) break;
         const display = displayValue(op.value);
         row.cells = { ...row.cells, [op.column_id]: display };
-        const baseCell = baseCellOf(base, row.id, op.column_id);
+        const baseCell = baseRowMap.get(row.id)?.record_cells?.[op.column_id] ?? null;
         row.record_cells = {
           ...row.record_cells,
           [op.column_id]: {
@@ -175,12 +227,12 @@ export function applyOpsToBase(
         break;
       }
       case 'cell.clear': {
-        const row = rows.get(op.row_ref.id);
-        if (!row || removedIds.has(row.id)) break;
+        const row = getMutableRow(op.row_ref.id);
+        if (!row) break;
         const nextCells = { ...row.cells };
         delete nextCells[op.column_id];
         row.cells = nextCells;
-        const baseCell = baseCellOf(base, row.id, op.column_id);
+        const baseCell = baseRowMap.get(row.id)?.record_cells?.[op.column_id] ?? null;
         if (baseCell) {
           row.record_cells = { ...row.record_cells, [op.column_id]: { ...baseCell, value: null } };
         } else if (row.record_cells) {
@@ -223,12 +275,14 @@ export function applyOpsToBase(
         break;
       }
       case 'item.edit': {
+        const row = getMutableRow(op.source_ref.id);
+        if (!row) break;
         const payload = op.payload as Record<string, RecordValue>;
+        const nextCells = { ...row.cells };
         for (const [key, value] of Object.entries(payload)) {
-          const row = rows.get(op.source_ref.id);
-          if (!row || removedIds.has(row.id)) continue;
-          row.cells = { ...row.cells, [key]: displayValue(value) };
+          nextCells[key] = displayValue(value);
         }
+        row.cells = nextCells;
         break;
       }
       case 'item.remove': {
@@ -237,24 +291,24 @@ export function applyOpsToBase(
       }
       case 'field.create': {
         if (!columns.some((c) => c.id === op.field_id)) {
-          columns = [...columns, {
+          ensureColumns().push({
             id: op.field_id,
             name: op.label,
             type: op.type,
             binding: { kind: 'custom_row_value', column_id: op.field_id },
             capabilities: { sortable: true, filterable: true, editable: true },
-          }];
+          });
         }
         break;
       }
       case 'field.update': {
-        columns = columns.map((c) => (c.id === op.field_id
+        columns = ensureColumns().map((c) => (c.id === op.field_id
           ? { ...c, name: op.label ?? c.name, type: op.type ?? c.type }
           : c));
         break;
       }
       case 'field.archive': {
-        columns = columns.filter((c) => c.id !== op.field_id);
+        columns = ensureColumns().filter((c) => c.id !== op.field_id);
         break;
       }
       case 'field.restore': {
@@ -262,12 +316,13 @@ export function applyOpsToBase(
       }
       case 'list.create': {
         if (!pendingLists.some((l) => l.id === op.list_id)) {
-          pendingLists.push({ id: op.list_id, name: op.name, source_kind: op.source_kind });
+          ensureLists().push({ id: op.list_id, name: op.name, source_kind: op.source_kind });
         }
         break;
       }
       case 'list.update': {
-        const existing = pendingLists.find((l) => l.id === op.list_id);
+        const lists = ensureLists();
+        const existing = lists.find((l) => l.id === op.list_id);
         if (existing && op.name) existing.name = op.name;
         break;
       }
@@ -276,12 +331,20 @@ export function applyOpsToBase(
     }
   }
 
-  const ordered = [...rows.values()].sort((a, b) => {
-    const aCreated = createdOrder.indexOf(a.id);
-    const bCreated = createdOrder.indexOf(b.id);
-    if (aCreated >= 0 || bCreated >= 0) return (aCreated < 0 ? 9999 : aCreated) - (bCreated < 0 ? 9999 : bCreated);
-    return 0;
-  });
+  let ordered: OverlayRow[];
+  if (createdOrder.length === 0) {
+    ordered = [...rows.values()];
+  } else {
+    const createdSet = new Set(createdOrder);
+    ordered = [];
+    for (const id of createdOrder) {
+      const created = rows.get(id);
+      if (created) ordered.push(created);
+    }
+    for (const row of rows.values()) {
+      if (!createdSet.has(row.id)) ordered.push(row);
+    }
+  }
   return { rows: ordered, columns, removedIds, pendingLists };
 }
 
@@ -407,7 +470,7 @@ export interface RecordsDraftApi {
   stageOps: (label: string, ops: RecordEdit[]) => void;
   ackSave: (
     manifest: SaveManifest,
-    response: { affected_values?: Array<{ row_ref: RecordRef; column_id: string; version: string }>; id_mappings?: Record<string, string> },
+    response: { affected_values?: Array<{ row_ref: RecordRef; column_id: string; version: string; value?: RecordValue }>; id_mappings?: Record<string, string> },
   ) => RecordEdit[];
   failSave: (manifest: SaveManifest, message: string, unknownOutcome: boolean) => void;
   setConflict: (info: ConflictInfo) => void;
@@ -426,14 +489,49 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ status: 'clean' });
   const [resumed, setResumed] = useState(false);
   const persistTimer = useRef<number | null>(null);
+
+  const baseRowMap = useMemo(() => new Map(base.rows.map((r) => [r.id, r])), [base.rows]);
+  const baseRowMapRef = useRef(baseRowMap);
+  baseRowMapRef.current = baseRowMap;
+  const baseRevisionRef = useRef(base.revision);
+  baseRevisionRef.current = base.revision;
+  const listIdRef = useRef(listId);
+  listIdRef.current = listId;
+  const draftIdRef = useRef(draftId);
+  draftIdRef.current = draftId;
   const opsRef = useRef(ops);
   opsRef.current = ops;
+  const undoStackRef = useRef(undoStack);
+  undoStackRef.current = undoStack;
+  const redoStackRef = useRef(redoStack);
+  redoStackRef.current = redoStack;
   const saveStatusRef = useRef(saveStatus);
   saveStatusRef.current = saveStatus;
   // Synchronous mirrors: acknowledged/persisted state must never depend on
   // whether React has flushed a render yet (RR16). Mutators that run back
   // to back in one tick (ackSave → beginSave) observe exact values.
   const generationRef = useRef(generation);
+
+  const setOpsSync = useCallback((nextOps: RecordEdit[]) => {
+    opsRef.current = nextOps;
+    setOps(nextOps);
+  }, []);
+  const setUndoSync = useCallback((nextUndo: DraftGroup[]) => {
+    undoStackRef.current = nextUndo;
+    setUndoStack(nextUndo);
+  }, []);
+  const setRedoSync = useCallback((nextRedo: DraftGroup[]) => {
+    redoStackRef.current = nextRedo;
+    setRedoStack(nextRedo);
+  }, []);
+  const setSaveStatusSync = useCallback((nextStatus: SaveStatus) => {
+    saveStatusRef.current = nextStatus;
+    setSaveStatus(nextStatus);
+  }, []);
+  const bumpGenerationSync = useCallback(() => {
+    generationRef.current += 1;
+    setGeneration(generationRef.current);
+  }, []);
 
   // Explicit scope ownership: switching list/workspace/account flushes the
   // previous scope synchronously and resets hook state, so edits never leak
@@ -460,15 +558,17 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       // Best effort flush; new scope still resets.
     }
     scopeRef.current = scopeKey;
-    setDraftId(`drd_${crypto.randomUUID()}`);
-    setOps([]);
-    setUndoStack([]);
-    setRedoStack([]);
-    setSaveStatus({ status: 'clean' });
+    const nextDraftId = `drd_${crypto.randomUUID()}`;
+    draftIdRef.current = nextDraftId;
+    setDraftId(nextDraftId);
+    setOpsSync([]);
+    setUndoSync([]);
+    setRedoSync([]);
+    setSaveStatusSync({ status: 'clean' });
     generationRef.current = 0;
     setGeneration(0);
     setResumed(false);
-  }, [scopeKey]);
+  }, [scopeKey, setOpsSync, setUndoSync, setRedoSync, setSaveStatusSync]);
 
   // Resume a persisted draft for this exact scope once its base arrives.
   useEffect(() => {
@@ -489,11 +589,11 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       const valid = (stored.operations as unknown[]).filter(
         (op): op is RecordEdit => !!op && typeof op === 'object' && typeof (op as RecordEdit).op === 'string' && typeof (op as RecordEdit).op_id === 'string',
       );
-      setOps(valid);
+      setOpsSync(valid);
       generationRef.current = stored.generation + 1;
       setGeneration(stored.generation + 1);
-      setUndoStack([{ id: newOpId('grp'), opIds: valid.map((op) => op.op_id), label: 'Recovered draft', ops: valid }]);
-      setSaveStatus({ status: 'unknown', manifest, message: 'A previous save response was lost. Retry with the same save before editing further.' });
+      setUndoSync([{ id: newOpId('grp'), opIds: valid.map((op) => op.op_id), label: 'Recovered draft', ops: valid }]);
+      setSaveStatusSync({ status: 'unknown', manifest, message: 'A previous save response was lost. Retry with the same save before editing further.' });
       return;
     }
     if (!stored || stored.operations.length === 0) return;
@@ -501,11 +601,11 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       (op): op is RecordEdit => !!op && typeof op === 'object' && typeof (op as RecordEdit).op === 'string' && typeof (op as RecordEdit).op_id === 'string',
     );
     if (valid.length === 0) return;
-    setOps(valid);
+    setOpsSync(valid);
     generationRef.current = stored.generation + 1;
     setGeneration(stored.generation + 1);
-    setUndoStack([{ id: newOpId('grp'), opIds: valid.map((op) => op.op_id), label: 'Recovered draft', ops: valid }]);
-  }, [resumed, userId, workspaceId, listId]);
+    setUndoSync([{ id: newOpId('grp'), opIds: valid.map((op) => op.op_id), label: 'Recovered draft', ops: valid }]);
+  }, [resumed, userId, workspaceId, listId, setOpsSync, setUndoSync, setSaveStatusSync]);
 
   // Persist coalesced: at most one write per 400ms of editing, plus flush
   // on hide/unload. The in-flight/unknown manifest travels with the ops so a
@@ -541,7 +641,7 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
         clearRecordsDraft(userId, workspaceId, listId);
       } else {
         storeRecordsDraft(userId, workspaceId, listId, {
-          draftId, generation, baseRevision: base.revision, operations: currentOps,
+          draftId: draftIdRef.current, generation: generationRef.current, baseRevision: baseRevisionRef.current, operations: currentOps,
           ...(pending ? { pendingSave: { saveId: pending.saveId, actionId: pending.actionId, opIds: pending.opIds, operations: pending.operations, listId: pending.listId, chunkIndex: pending.chunkIndex, chunkCount: pending.chunkCount } } : {}),
         });
       }
@@ -553,34 +653,41 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       document.removeEventListener('visibilitychange', onHide);
       window.removeEventListener('pagehide', flush);
     };
-  }, [userId, workspaceId, listId, draftId, generation, base.revision]);
+  }, [userId, workspaceId, listId]);
 
   const overlay = useMemo(() => applyOpsToBase(base, ops), [base, ops]);
 
   const pushGroup = useCallback((label: string, nextOps: RecordEdit[], groupOpIds: string[], replaced?: RecordEdit[]) => {
     const payloads = nextOps.filter((op) => groupOpIds.includes(op.op_id));
-    setOps(nextOps);
-    setUndoStack((prev) => [...prev, { id: newOpId('grp'), opIds: groupOpIds, label, ops: payloads, ...(replaced && replaced.length > 0 ? { replaced } : {}) }]);
-    setRedoStack([]);
-    setGeneration((g) => g + 1);
-  }, []);
+    setOpsSync(nextOps);
+    setUndoSync([
+      ...undoStackRef.current,
+      { id: newOpId('grp'), opIds: groupOpIds, label, ops: payloads, ...(replaced && replaced.length > 0 ? { replaced } : {}) },
+    ]);
+    setRedoSync([]);
+    bumpGenerationSync();
+  }, [setOpsSync, setUndoSync, setRedoSync, bumpGenerationSync]);
 
   const setCell = useCallback((rowRef: RecordRef, columnId: string, value: RecordValue) => {
-    const baseCell = baseCellOf(base, rowRef.id, columnId);
+    const baseCell = baseRowMapRef.current.get(rowRef.id)?.record_cells?.[columnId] ?? null;
     const baseValue = baseCell?.value ?? null;
-    const replaced = ops.filter((op) =>
+    const currentOps = opsRef.current;
+    const replaced = currentOps.filter((op) =>
       (op.op === 'cell.set' || op.op === 'cell.clear') &&
       op.row_ref.kind === rowRef.kind && op.row_ref.id === rowRef.id && op.column_id === columnId
     );
-    const others = ops.filter((op) => !replaced.includes(op));
+    const others = replaced.length === 0 ? currentOps : currentOps.filter((op) => !replaced.includes(op));
     // Editing back to the saved value clears dirtiness instead of staging a no-op.
     if (baseCell && valuesEqual(baseValue, value)) {
       if (replaced.length > 0) {
-        setOps(others);
-        setUndoStack((stack) => [...stack, { id: newOpId('grp'), opIds: [], label: `Revert ${columnId}`, ops: [], replaced }]);
-        setRedoStack([]);
-        setGeneration((g) => g + 1);
+        setOpsSync(others);
+        setUndoSync([...undoStackRef.current, { id: newOpId('grp'), opIds: [], label: `Revert ${columnId}`, ops: [], replaced }]);
+        setRedoSync([]);
+        bumpGenerationSync();
       }
+      return;
+    }
+    if (replaced.length === 1 && replaced[0]!.op === 'cell.set' && valuesEqual(replaced[0]!.value, value)) {
       return;
     }
     // Unique operation identity per edit: acknowledgement removes only the
@@ -591,146 +698,145 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       op: 'cell.set', op_id: opId, row_ref: rowRef, column_id: columnId,
       value, base_token: baseCell?.version,
     };
-    setOps([...others, op]);
+    setOpsSync([...others, op]);
     // Continuous typing on one cell coalesces into its existing group by cell
     // coordinates. Undo must restore the value from before the group, so the
     // group keeps only its original predecessor, never intermediates.
-    setUndoStack((stack) => {
-      const last = stack[stack.length - 1];
-      const lastOp = last?.ops[0];
-      if (last && last.ops.length === 1 && lastOp &&
-        (lastOp.op === 'cell.set' || lastOp.op === 'cell.clear') &&
-        lastOp.row_ref.id === rowRef.id && lastOp.column_id === columnId) {
-        const original = mergeEditPredecessors(last.replaced);
-        return [...stack.slice(0, -1), { ...last, opIds: [opId], ops: [op], ...(original.length > 0 ? { replaced: original } : {}) }];
-      }
-      return [...stack, { id: newOpId('grp'), opIds: [opId], label: `Edit ${columnId}`, ops: [op], ...(replaced.length > 0 ? { replaced } : {}) }];
-    });
-    setRedoStack([]);
-    setGeneration((g) => g + 1);
-  }, [base, ops]);
+    const stack = undoStackRef.current;
+    const last = stack[stack.length - 1];
+    const lastOp = last?.ops[0];
+    if (last && last.ops.length === 1 && lastOp &&
+      (lastOp.op === 'cell.set' || lastOp.op === 'cell.clear') &&
+      lastOp.row_ref.id === rowRef.id && lastOp.column_id === columnId) {
+      const original = mergeEditPredecessors(last.replaced);
+      setUndoSync([...stack.slice(0, -1), { ...last, opIds: [opId], ops: [op], ...(original.length > 0 ? { replaced: original } : {}) }]);
+    } else {
+      setUndoSync([...stack, { id: newOpId('grp'), opIds: [opId], label: `Edit ${columnId}`, ops: [op], ...(replaced.length > 0 ? { replaced } : {}) }]);
+    }
+    setRedoSync([]);
+    bumpGenerationSync();
+  }, [setOpsSync, setUndoSync, setRedoSync, bumpGenerationSync]);
 
   const clearCell = useCallback((rowRef: RecordRef, columnId: string) => {
     const opId = `op_cell_${crypto.randomUUID().slice(0, 8)}`;
-    const baseCell = baseCellOf(base, rowRef.id, columnId);
+    const baseCell = baseRowMapRef.current.get(rowRef.id)?.record_cells?.[columnId] ?? null;
     const op: RecordEdit = {
       op: 'cell.clear', op_id: opId, row_ref: rowRef, column_id: columnId,
       base_token: baseCell?.version,
     };
-    const replaced = ops.filter((o) =>
+    const currentOps = opsRef.current;
+    const replaced = currentOps.filter((o) =>
       (o.op === 'cell.set' || o.op === 'cell.clear') &&
       o.row_ref.kind === rowRef.kind && o.row_ref.id === rowRef.id && o.column_id === columnId
     );
-    const others = ops.filter((o) => !replaced.includes(o));
+    const others = replaced.length === 0 ? currentOps : currentOps.filter((o) => !replaced.includes(o));
     pushGroup(`Clear ${columnId}`, [...others, op], [opId], replaced);
-  }, [base, ops, pushGroup]);
+  }, [pushGroup]);
 
   const createRow = useCallback((kind: RecordRef['kind'], initialValues?: Record<string, RecordValue>) => {
     const tempId = `row_${crypto.randomUUID()}`;
     const opId = `op_row_${tempId}`;
     const op: RecordEdit = {
       op: 'row.create', op_id: opId,
-      row_ref: { kind, id: tempId }, list_id: listId, initial_values: initialValues,
+      row_ref: { kind, id: tempId }, list_id: listIdRef.current, initial_values: initialValues,
     };
-    pushGroup('Add row', [...ops, op], [opId]);
+    pushGroup('Add row', [...opsRef.current, op], [opId]);
     return tempId;
-  }, [listId, ops, pushGroup]);
+  }, [pushGroup]);
 
   const removeRow = useCallback((rowRef: RecordRef) => {
     const opId = newOpId('op_del');
     const op: RecordEdit = { op: 'row.remove', op_id: opId, row_ref: rowRef };
-    pushGroup('Remove row', [...ops, op], [opId]);
-  }, [ops, pushGroup]);
+    pushGroup('Remove row', [...opsRef.current, op], [opId]);
+  }, [pushGroup]);
 
   const restoreRow = useCallback((rowRef: RecordRef) => {
     const opId = newOpId('op_restore');
     const op: RecordEdit = { op: 'row.restore', op_id: opId, row_ref: rowRef };
-    pushGroup('Restore row', [...ops, op], [opId]);
-  }, [ops, pushGroup]);
+    pushGroup('Restore row', [...opsRef.current, op], [opId]);
+  }, [pushGroup]);
 
   const createField = useCallback((label: string, type: RecordColumn['type']) => {
     const fieldId = `fld_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const opId = `op_field_${fieldId}`;
-    const op: RecordEdit = { op: 'field.create', op_id: opId, field_id: fieldId, list_id: listId, label, type };
-    pushGroup(`Add column ${label}`, [...ops, op], [opId]);
+    const op: RecordEdit = { op: 'field.create', op_id: opId, field_id: fieldId, list_id: listIdRef.current, label, type };
+    pushGroup(`Add column ${label}`, [...opsRef.current, op], [opId]);
     return fieldId;
-  }, [listId, ops, pushGroup]);
+  }, [pushGroup]);
 
   const updateField = useCallback((fieldId: string, label?: string) => {
     const opId = newOpId('op_field_upd');
     const op: RecordEdit = { op: 'field.update', op_id: opId, field_id: fieldId, label };
-    pushGroup('Rename column', [...ops, op], [opId]);
-  }, [ops, pushGroup]);
+    pushGroup('Rename column', [...opsRef.current, op], [opId]);
+  }, [pushGroup]);
 
   const archiveField = useCallback((fieldId: string) => {
     const opId = newOpId('op_field_arch');
     const op: RecordEdit = { op: 'field.archive', op_id: opId, field_id: fieldId };
-    pushGroup('Remove column', [...ops, op], [opId]);
-  }, [ops, pushGroup]);
+    pushGroup('Remove column', [...opsRef.current, op], [opId]);
+  }, [pushGroup]);
 
   const createList = useCallback((name: string) => {
     // A new list asks for a name only and starts with a Name column; rows
     // are added explicitly afterwards, never fabricated.
-    const listId = `lst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const nextListId = `lst_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const fieldId = `fld_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const listOp: RecordEdit = { op: 'list.create', op_id: newOpId('op_list'), list_id: listId, name, source_kind: 'custom' };
-    const fieldOp: RecordEdit = { op: 'field.create', op_id: newOpId('op_field'), field_id: fieldId, list_id: listId, label: 'Name', type: 'text' };
-    pushGroup(`Create list ${name}`, [...ops, listOp, fieldOp], [listOp.op_id, fieldOp.op_id]);
-    return listId;
-  }, [ops, pushGroup]);
+    const listOp: RecordEdit = { op: 'list.create', op_id: newOpId('op_list'), list_id: nextListId, name, source_kind: 'custom' };
+    const fieldOp: RecordEdit = { op: 'field.create', op_id: newOpId('op_field'), field_id: fieldId, list_id: nextListId, label: 'Name', type: 'text' };
+    pushGroup(`Create list ${name}`, [...opsRef.current, listOp, fieldOp], [listOp.op_id, fieldOp.op_id]);
+    return nextListId;
+  }, [pushGroup]);
 
   const undo = useCallback(() => {
-    const group = undoStack[undoStack.length - 1];
+    const stack = undoStackRef.current;
+    const group = stack[stack.length - 1];
     if (!group) return;
-    setUndoStack((stack) => stack.slice(0, -1));
-    setRedoStack((redo) => [...redo, group]);
-    setOps((prev) => {
-      let next = prev.filter((op) => !group.opIds.includes(op.op_id));
-      // Undoing a row creation also drops edits staged on that draft-only row.
-      const createdIds = group.ops
-        .filter((op): op is Extract<RecordEdit, { op: 'row.create' }> => op.op === 'row.create')
-        .map((op) => op.row_ref.id);
-      if (createdIds.length > 0) {
-        next = next.filter((op) => !createdIds.some((id) => opTargetsRow(op, id)));
+    setUndoSync(stack.slice(0, -1));
+    setRedoSync([...redoStackRef.current, group]);
+    let next = opsRef.current.filter((op) => !group.opIds.includes(op.op_id));
+    // Undoing a row creation also drops edits staged on that draft-only row.
+    const createdIds = group.ops
+      .filter((op): op is Extract<RecordEdit, { op: 'row.create' }> => op.op === 'row.create')
+      .map((op) => op.row_ref.id);
+    if (createdIds.length > 0) {
+      next = next.filter((op) => !createdIds.some((id) => opTargetsRow(op, id)));
+    }
+    // Restore the predecessor unsaved value when an edit replaced one:
+    // editing A, then B, then A again undoes to the prior unsaved A.
+    if (group.replaced && group.replaced.length > 0) {
+      const present = new Set(next.map((op) => op.op_id));
+      for (const rep of group.replaced) {
+        if (!present.has(rep.op_id)) next.push(rep);
       }
-      // Restore the predecessor unsaved value when an edit replaced one:
-      // editing A, then B, then A again undoes to the prior unsaved A.
-      if (group.replaced && group.replaced.length > 0) {
-        const present = new Set(next.map((op) => op.op_id));
-        for (const rep of group.replaced) {
-          if (!present.has(rep.op_id)) next.push(rep);
-        }
-      }
-      return next;
-    });
-    setGeneration((g) => g + 1);
-  }, [undoStack]);
+    }
+    setOpsSync(next);
+    bumpGenerationSync();
+  }, [setUndoSync, setRedoSync, setOpsSync, bumpGenerationSync]);
 
   const redo = useCallback(() => {
-    const group = redoStack[redoStack.length - 1];
+    const stack = redoStackRef.current;
+    const group = stack[stack.length - 1];
     if (!group) return;
-    setRedoStack((stack) => stack.slice(0, -1));
-    setUndoStack((stack) => [...stack, group]);
-    setOps((prev) => {
-      let next = [...prev];
-      if (group.replaced && group.replaced.length > 0) {
-        const replacedIds = new Set(group.replaced.map((op) => op.op_id));
-        next = next.filter((op) => !replacedIds.has(op.op_id));
-      }
-      const present = new Set(next.map((op) => op.op_id));
-      return [...next, ...group.ops.filter((op) => !present.has(op.op_id))];
-    });
-    setGeneration((g) => g + 1);
-  }, [redoStack]);
+    setRedoSync(stack.slice(0, -1));
+    setUndoSync([...undoStackRef.current, group]);
+    let next = [...opsRef.current];
+    if (group.replaced && group.replaced.length > 0) {
+      const replacedIds = new Set(group.replaced.map((op) => op.op_id));
+      next = next.filter((op) => !replacedIds.has(op.op_id));
+    }
+    const present = new Set(next.map((op) => op.op_id));
+    setOpsSync([...next, ...group.ops.filter((op) => !present.has(op.op_id))]);
+    bumpGenerationSync();
+  }, [setRedoSync, setUndoSync, setOpsSync, bumpGenerationSync]);
 
   const discard = useCallback(() => {
-    setOps([]);
-    setUndoStack([]);
-    setRedoStack([]);
-    setSaveStatus({ status: 'clean' });
-    setGeneration((g) => g + 1);
+    setOpsSync([]);
+    setUndoSync([]);
+    setRedoSync([]);
+    setSaveStatusSync({ status: 'clean' });
+    bumpGenerationSync();
     clearRecordsDraft(userId, workspaceId, listId);
-  }, [userId, workspaceId, listId]);
+  }, [userId, workspaceId, listId, setOpsSync, setUndoSync, setRedoSync, setSaveStatusSync, bumpGenerationSync]);
 
   /** Stage an externally built op group (paste, fill, assistant patch) as one undo unit. */
   const stageOps = useCallback((label: string, staged: RecordEdit[]) => {
@@ -750,15 +856,15 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       return stagedIds.has(op.op_id);
     });
     const kept = current.filter((op) => !replaced.includes(op));
-    setOps([...kept, ...staged]);
+    setOpsSync([...kept, ...staged]);
     const ids = staged.map((op) => op.op_id);
-    setUndoStack((stack) => [...stack, { id: newOpId('grp'), opIds: ids, label, ops: staged, ...(replaced.length > 0 ? { replaced } : {}) }]);
-    setRedoStack([]);
-    setGeneration((g) => g + 1);
-  }, []);
+    setUndoSync([...undoStackRef.current, { id: newOpId('grp'), opIds: ids, label, ops: staged, ...(replaced.length > 0 ? { replaced } : {}) }]);
+    setRedoSync([]);
+    bumpGenerationSync();
+  }, [setOpsSync, setUndoSync, setRedoSync, bumpGenerationSync]);
 
   const beginSave = useCallback((chunk?: { operations: RecordEdit[]; chunkIndex: number; chunkCount: number; saveId?: string }): SaveManifest | null => {
-    const chunkOps = chunk?.operations ?? ops;
+    const chunkOps = chunk?.operations ?? opsRef.current;
     if (chunkOps.length === 0) return null;
     const manifest: SaveManifest = {
       saveId: chunk?.saveId ?? `save_${crypto.randomUUID()}`,
@@ -769,14 +875,14 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       chunkIndex: chunk?.chunkIndex ?? 0,
       chunkCount: chunk?.chunkCount ?? 1,
     };
-    setSaveStatus({ status: 'saving', manifest });
+    setSaveStatusSync({ status: 'saving', manifest });
     try {
       // Persist the live draft, not the captured render snapshot: chunk 2
       // begins after chunk 1 was acknowledged, so the closure ops would
       // resurrect already-saved operations on a hard termination.
       const liveOps = opsRef.current;
       storeRecordsDraft(userId, workspaceId, listId, {
-        draftId, generation: generationRef.current, baseRevision: base.revision, operations: liveOps,
+        draftId: draftIdRef.current, generation: generationRef.current, baseRevision: baseRevisionRef.current, operations: liveOps,
         pendingSave: {
           saveId: manifest.saveId, actionId: manifest.actionId, opIds: manifest.opIds,
           operations: manifest.operations, listId, chunkIndex: manifest.chunkIndex, chunkCount: manifest.chunkCount,
@@ -786,10 +892,10 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       // Memory editing stays usable.
     }
     return manifest;
-  }, [ops, listId, userId, workspaceId, draftId, generation, base.revision]);
+  }, [listId, userId, workspaceId, setSaveStatusSync]);
 
   const ackSave = useCallback((manifest: SaveManifest, response: {
-    affected_values?: Array<{ row_ref: RecordRef; column_id: string; version: string }>;
+    affected_values?: Array<{ row_ref: RecordRef; column_id: string; version: string; value?: RecordValue }>;
     id_mappings?: Record<string, string>;
   }): RecordEdit[] => {
     const mappings = response.id_mappings ?? {};
@@ -818,19 +924,17 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
     // Acknowledge only the exact submitted operation identities: newer edits
     // made during the flight carry different IDs and survive, rebased onto
     // the authoritative returned versions and remapped IDs.
+    const ackedIds = new Set(manifest.opIds);
     const remaining = opsRef.current
-      .filter((op) => !manifest.opIds.includes(op.op_id))
+      .filter((op) => !ackedIds.has(op.op_id))
       .map(rebase);
-    opsRef.current = remaining;
-    generationRef.current += 1;
-    setOps(remaining);
-    setSaveStatus({ status: 'clean' });
-    setGeneration(generationRef.current);
+    setOpsSync(remaining);
+    setSaveStatusSync({ status: 'clean' });
+    bumpGenerationSync();
     // Acknowledged operations leave local Undo history: surviving during-flight
     // edits keep their groups, pruned to live operations only. Cleared
     // predecessors are set explicitly: spreading the old group would
     // otherwise resurrect an acknowledged `replaced` array.
-    const ackedIds = new Set(manifest.opIds);
     const pruneGroup = (group: DraftGroup): DraftGroup | null => {
       const liveOps = group.ops.filter((op) => !ackedIds.has(op.op_id));
       const liveReplaced = (group.replaced ?? []).filter((op) => !ackedIds.has(op.op_id));
@@ -844,21 +948,21 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       if (liveReplaced.length > 0) pruned.replaced = liveReplaced;
       return pruned;
     };
-    setUndoStack((prev) => prev.map(pruneGroup).filter((g): g is DraftGroup => g !== null));
-    setRedoStack((prev) => prev.map(pruneGroup).filter((g): g is DraftGroup => g !== null));
+    setUndoSync(undoStackRef.current.map(pruneGroup).filter((g): g is DraftGroup => g !== null));
+    setRedoSync(redoStackRef.current.map(pruneGroup).filter((g): g is DraftGroup => g !== null));
     try {
       if (remaining.length === 0) {
         clearRecordsDraft(userId, workspaceId, listId);
       } else {
         storeRecordsDraft(userId, workspaceId, listId, {
-          draftId, generation: generationRef.current, baseRevision: base.revision, operations: remaining,
+          draftId: draftIdRef.current, generation: generationRef.current, baseRevision: baseRevisionRef.current, operations: remaining,
         });
       }
     } catch {
       // Best effort.
     }
     return remaining;
-  }, [userId, workspaceId, listId, draftId, base.revision]);
+  }, [userId, workspaceId, listId, setOpsSync, setSaveStatusSync, bumpGenerationSync, setUndoSync, setRedoSync]);
 
   const failSave = useCallback((manifest: SaveManifest, message: string, unknownOutcome: boolean) => {
     // The manifest (exact save/action ids plus payload) is retained: an
@@ -869,7 +973,7 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
     if (unknownOutcome) {
       try {
         storeRecordsDraft(userId, workspaceId, listId, {
-          draftId, generation: generationRef.current, baseRevision: base.revision, operations: opsRef.current,
+          draftId: draftIdRef.current, generation: generationRef.current, baseRevision: baseRevisionRef.current, operations: opsRef.current,
           pendingSave: {
             saveId: manifest.saveId, actionId: manifest.actionId, opIds: manifest.opIds,
             operations: manifest.operations, listId: manifest.listId,
@@ -880,22 +984,23 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
         // Memory editing stays usable.
       }
     }
-    setSaveStatus(unknownOutcome
+    setSaveStatusSync(unknownOutcome
       ? { status: 'unknown', manifest, message }
       : { status: 'error', message });
-  }, [userId, workspaceId, listId, draftId, generation, base.revision]);
+  }, [userId, workspaceId, listId, setSaveStatusSync]);
 
   const setConflict = useCallback((info: ConflictInfo) => {
-    setSaveStatus({ status: 'conflict', info });
-  }, []);
+    setSaveStatusSync({ status: 'conflict', info });
+  }, [setSaveStatusSync]);
 
   const clearConflict = useCallback((strategy: 'keep-mine' | 'use-saved') => {
-    if (saveStatus.status !== 'conflict') return;
+    const currentStatus = saveStatusRef.current;
+    if (currentStatus.status !== 'conflict') return;
     if (strategy === 'use-saved') {
-      const opId = saveStatus.info.opId;
+      const opId = currentStatus.info.opId;
       if (opId) {
-        setOps((prev) => prev.filter((op) => op.op_id !== opId));
-        setUndoStack((stack) => [...stack, { id: newOpId('grp'), opIds: [], label: 'Accept saved value', ops: [] }]);
+        setOpsSync(opsRef.current.filter((op) => op.op_id !== opId));
+        setUndoSync([...undoStackRef.current, { id: newOpId('grp'), opIds: [], label: 'Accept saved value', ops: [] }]);
       }
       // Without an operation identity the conflict cannot name its target:
       // keep the entire draft for narrow review instead of discarding it.
@@ -903,19 +1008,21 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
       // Keep mine is a reviewed correction: refresh the conflicted operation's
       // base precondition to the current server version so the retry does not
       // false-conflict against its own prior Save.
-      const opId = saveStatus.info.opId;
-      const currentToken = saveStatus.info.currentToken;
+      const opId = currentStatus.info.opId;
+      const currentToken = currentStatus.info.currentToken;
       if (opId && currentToken) {
-        setOps((prev) => prev.map((op) =>
+        setOpsSync(opsRef.current.map((op) =>
           op.op_id === opId && ('base_token' in op) ? { ...op, base_token: currentToken } : op
         ));
       }
     }
-    setSaveStatus({ status: 'clean' });
-    setGeneration((g) => g + 1);
-  }, [saveStatus]);
+    setSaveStatusSync({ status: 'clean' });
+    bumpGenerationSync();
+  }, [setOpsSync, setUndoSync, setSaveStatusSync, bumpGenerationSync]);
 
-  return {
+  const storageDurable = useMemo(() => isRecordsDraftDurable(), []);
+
+  return useMemo(() => ({
     draftId,
     generation,
     ops,
@@ -927,7 +1034,7 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
     canUndo: undoStack.length > 0,
     canRedo: redoStack.length > 0,
     saveStatus,
-    storageDurable: isRecordsDraftDurable(),
+    storageDurable,
     setCell,
     clearCell,
     createRow,
@@ -946,5 +1053,35 @@ export function useRecordsDraft(options: UseRecordsDraftOptions): RecordsDraftAp
     failSave,
     setConflict,
     clearConflict,
-  };
+  }), [
+    draftId,
+    generation,
+    ops,
+    overlay.rows,
+    overlay.columns,
+    overlay.removedIds,
+    overlay.pendingLists,
+    undoStack.length,
+    redoStack.length,
+    saveStatus,
+    storageDurable,
+    setCell,
+    clearCell,
+    createRow,
+    removeRow,
+    restoreRow,
+    createField,
+    updateField,
+    archiveField,
+    createList,
+    undo,
+    redo,
+    discard,
+    beginSave,
+    stageOps,
+    ackSave,
+    failSave,
+    setConflict,
+    clearConflict,
+  ]);
 }

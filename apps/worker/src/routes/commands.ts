@@ -36,6 +36,7 @@ import { handleCommitUndo, handleUndoPreview } from './actions.js';
 import { listAvailableModels, NATIVE_AUDIO_TRANSCRIPTION_IMPLEMENTED, PRODUCTION_REGISTRY, resolveVoiceRoute } from '@otis/agent';
 import type { ModelEntry, ThinkingChoice } from '@otis/agent';
 import { buildTodayBrief, productionBriefKernel } from '../brief/index.js';
+import { notifyActorChatActivity } from '../dispatchHint.js';
 import type { Env } from '../index.js';
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
 import { requireWorkspaceScope } from './scope.js';
@@ -722,6 +723,7 @@ export async function handleExecuteCommand(request: Request, env: Env, workspace
   }
   try {
     const accepted = await acceptWebMessage(env.DB, { workspaceId, chatId, userId: scope.user.id, clientMessageId: clientMessageId, text: text, command });
+    await notifyActorChatActivity(env, workspaceId, chatId);
     const saved = await env.DB.prepare(`SELECT payload_json FROM run_activity WHERE workspace_id = ? AND chat_id = ? AND run_id = ? AND type = 'answer_saved' ORDER BY cursor DESC LIMIT 1`).bind(workspaceId, chatId, accepted.run_id).first<{ payload_json: string }>();
     const completion = saved ? JSON.parse(saved.payload_json) as { reply: string; selected_workspace_id: string | null } : { reply: command.reply, selected_workspace_id: null };
     return jsonSuccess({ ...accepted, ...completion }, request.url.includes('/commands') ? 200 : 202, { 'x-request-id': requestId });

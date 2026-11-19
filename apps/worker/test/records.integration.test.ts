@@ -13,7 +13,8 @@ import {
 } from '@otis/ledger';
 import { createWorkspace, sha256 } from '@otis/identity';
 import { AUTH_BOUNDS } from '@otis/contracts';
-import { handleGetRecords, handleSaveRecords } from '../src/routes/records.js';
+import { createRecordsStream, handleGetRecords, handleSaveRecords } from '../src/routes/records.js';
+import { liveChatBus } from '../src/chat/liveBus.js';
 import type { Env } from '../src/index.js';
 
 /**
@@ -624,13 +625,13 @@ describe('R16 Slice B authoritative saves', () => {
     expect(res.status).toBe('applied');
     // Targeted hydration (entity family batch, touched-lifecycle batch,
     // records-scope batch) plus one atomic commit batch: cost follows the
-    // touched entity, never the workspace. 25 prepares: guard/receipt reads,
+    // touched entity, never the workspace. 26 prepares: guard/receipt reads,
     // 7-statement family hydration, touched lifecycle reads, records scope
     // reads including the targeted column definitions behind the
     // calculated-column write guard, and the commit sequence (guard, event,
-    // receipt, quota, workspace, entity row). Re-pin with cause if this moves.
+    // receipt, quota, workspace, entity row, retrieval_sources dirty upsert).
     expect(batches).toBe(4);
-    expect(prepares).toBe(25);
+    expect(prepares).toBe(26);
   });
 
   it('rolls a chunk back atomically when a later op is invalid', async () => {    const beforeEvents = await eventCount(WS);
@@ -701,5 +702,491 @@ describe('R16 Slice B authoritative saves', () => {
       .record_cells!['name']!;
     expect(nameCell.value).toBe('Undo Co');
     expect(await liveEqualsRebuild()).toBe(true);
+  });
+
+  it('formats currency, quote, and date values without raw JSON leaks in cells', async () => {
+    const made = await postSave(WS, {
+      listId: 'leads', save_id: 'save_fmt0', action_id: 'act_rec_fmt0',
+      operations: [
+        {
+          op: 'field.create', op_id: 'op_fmt_d1',
+          field_id: 'renewal_date', list_id: 'leads', label: 'Renewal Date', type: 'date',
+        },
+        {
+          op: 'row.create', op_id: 'op_fmt_r0',
+          row_ref: { kind: 'entity', id: 'tmp-fmt' }, list_id: 'leads',
+          initial_values: { name: 'Format JSON Check' },
+        },
+      ],
+    });
+    expect(made.status).toBe(200);
+    const entityId = (made.json['id_mappings'] as Record<string, string>)['tmp-fmt']!;
+
+    // Seed legacy entity_state JSON values (deal_value + custom date)
+    const srcEvt = await env.DB.prepare(
+      `SELECT id FROM events WHERE workspace_id = ? AND entity_id = ? LIMIT 1`,
+    ).bind(WS, entityId).first<{ id: string }>();
+    const sourceEventId = srcEvt!.id;
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO entity_state (id, workspace_id, entity_id, field_name, state, value_text, value_json, provenance, revision, source_event_id, updated_at)
+         VALUES (?, ?, ?, 'deal_value', 'clear', NULL, ?, 'stated', 1, ?, ?),
+                (?, ?, ?, 'renewal_date', 'clear', NULL, ?, 'stated', 1, ?, ?)`,
+      ).bind(
+        `es_${entityId}_dv`, WS, entityId, JSON.stringify({ currency: 'EUR', amount: 245000, role: 'offered' }), sourceEventId, NOW,
+        `es_${entityId}_rd`, WS, entityId, JSON.stringify({ local_date: '2026-06-15' }), sourceEventId, NOW,
+      ),
+    ]);
+
+    const res = await getLists(WS, '?list=leads');
+    const leads = listById(res, 'leads');
+    const renewalCol = leads.columns.find((c) => c.id === 'renewal_date');
+    expect(renewalCol?.name).toBe('Renewal Date');
+    expect((renewalCol as { type?: string } | undefined)?.type).toBe('date');
+
+    const row = leads.rows.find((r) => r.id === entityId)!;
+    expect(row.cells['value']).toBe('2450 EUR (offered)');
+    expect(row.cells['value']).not.toContain('{');
+    expect(row.record_cells!['value']!.value).toEqual({ currency: 'EUR', amount: 245000, role: 'offered' });
+    expect(row.cells['renewal_date']).toBe('2026-06-15');
+    expect(row.cells['renewal_date']).not.toContain('{');
+    expect(row.record_cells!['renewal_date']!.value).toEqual({ local_date: '2026-06-15' });
+
+    // Custom list date and currency columns also stay readable in cells
+    const customSetup = await postSave(WS, {
+      listId: 'deals_custom', save_id: 'save_fmt_c1', action_id: 'act_rec_fmt_c1',
+      operations: [
+        { op: 'list.create', op_id: 'op_fc_l', list_id: 'deals_custom', name: 'Deals Custom', source_kind: 'custom' },
+        { op: 'field.create', op_id: 'op_fc_1', field_id: 'budget', list_id: 'deals_custom', label: 'Budget', type: 'currency' },
+        { op: 'field.create', op_id: 'op_fc_2', field_id: 'target_day', list_id: 'deals_custom', label: 'Target Day', type: 'date' },
+        {
+          op: 'row.create', op_id: 'op_fc_r',
+          row_ref: { kind: 'custom', id: 'row_fc_1' }, list_id: 'deals_custom',
+          initial_values: { budget: '1500 EUR', target_day: { local_date: '2026-09-01' } },
+        },
+      ],
+    });
+    expect(customSetup.status).toBe(200);
+    const customPage = await getLists(WS, '?list=deals_custom');
+    const customRow = listById(customPage, 'deals_custom').rows.find((r) => r.id === 'row_fc_1')!;
+    expect(customRow.cells['budget']).toBe('1500 EUR (offered)');
+    expect(customRow.cells['budget']).not.toContain('{');
+    expect(customRow.record_cells!['budget']!.value).toEqual({ amount: 150000, currency: 'EUR', role: 'offered' });
+    expect(customRow.cells['target_day']).toBe('2026-09-01');
+    expect(customRow.record_cells!['target_day']!.value).toEqual({ local_date: '2026-09-01' });
+  });
+
+  it('sorts arbitrarily across built-in and custom columns with stable keyset paging', async () => {
+    const setup = await postSave(WS, {
+      listId: 'leads', save_id: 'save_srt_def', action_id: 'act_rec_srt_def',
+      operations: [
+        { op: 'field.create', op_id: 'op_sd_score', field_id: 'deal_score', list_id: 'leads', label: 'Score', type: 'number' },
+        { op: 'row.create', op_id: 'op_sr_1', row_ref: { kind: 'entity', id: 'tmp-s1' }, list_id: 'leads', initial_values: { name: 'SortZeta', company: 'Beta Corp', value: '200 EUR', deal_score: 20 } },
+        { op: 'row.create', op_id: 'op_sr_2', row_ref: { kind: 'entity', id: 'tmp-s2' }, list_id: 'leads', initial_values: { name: 'SortAlpha', company: 'Alpha Corp', value: '1500 EUR', deal_score: 100 } },
+        { op: 'row.create', op_id: 'op_sr_3', row_ref: { kind: 'entity', id: 'tmp-s3' }, list_id: 'leads', initial_values: { name: 'SortGamma', company: 'Gamma Corp', value: '500 EUR', deal_score: 5 } },
+      ],
+    });
+    expect(setup.status).toBe(200);
+
+    // Numeric sorting on `value` orders 1500 -> 500 -> 200 (not lexicographical '500' > '200' > '1500')
+    const byValueDesc = await getLists(WS, '?list=leads&sort=value:desc&search=Sort');
+    expect(listById(byValueDesc, 'leads').rows.map((r) => r.cells['name'])).toEqual([
+      'SortAlpha', 'SortGamma', 'SortZeta',
+    ]);
+
+    // Company sort + paging with limit=2 drops/duplicates zero rows
+    const page1 = await getLists(WS, '?list=leads&sort=company:asc&search=Sort&limit=2');
+    const l1 = listById(page1, 'leads');
+    expect(l1.rows.map((r) => r.cells['name'])).toEqual(['SortAlpha', 'SortZeta']);
+    expect(l1.next_cursor).toBeTruthy();
+    const page2 = await getLists(WS, `?list=leads&sort=company:asc&search=Sort&limit=2&cursor=${encodeURIComponent(l1.next_cursor!)}`);
+    expect(listById(page2, 'leads').rows.map((r) => r.cells['name'])).toEqual(['SortGamma']);
+
+    // Custom field_defs numeric column sorting on leads
+    const byScoreDesc = await getLists(WS, '?list=leads&sort=deal_score:desc&search=Sort');
+    expect(listById(byScoreDesc, 'leads').rows.map((r) => r.cells['name'])).toEqual([
+      'SortAlpha', 'SortZeta', 'SortGamma',
+    ]);
+
+    // Tasks sorting and status filtering
+    const tSetup = await postSave(WS, {
+      listId: 'tasks', save_id: 'save_srt_t', action_id: 'act_rec_srt_t',
+      operations: [
+        { op: 'row.create', op_id: 'op_st_1', row_ref: { kind: 'task', id: 'tmp-st1' }, list_id: 'tasks', initial_values: { title: 'SortTask Zulu' } },
+        { op: 'row.create', op_id: 'op_st_2', row_ref: { kind: 'task', id: 'tmp-st2' }, list_id: 'tasks', initial_values: { title: 'SortTask Alpha' } },
+      ],
+    });
+    const t2Id = (tSetup.json['id_mappings'] as Record<string, string>)['tmp-st2']!;
+    await postSave(WS, {
+      listId: 'tasks', save_id: 'save_srt_t_done', action_id: 'act_rec_srt_td',
+      operations: [{ op: 'cell.set', op_id: 'op_td', row_ref: { kind: 'task', id: t2Id }, column_id: 'status', value: 'done' }],
+    });
+    const tasksSorted = await getLists(WS, '?list=tasks&sort=title:asc&search=SortTask');
+    expect(listById(tasksSorted, 'tasks').rows.map((r) => r.cells['title'])).toEqual([
+      'SortTask Alpha', 'SortTask Zulu',
+    ]);
+    const tasksDone = await getLists(WS, '?list=tasks&status=done&search=SortTask');
+    expect(listById(tasksDone, 'tasks').rows.map((r) => r.cells['title'])).toEqual(['SortTask Alpha']);
+  });
+
+  it('allows concurrent edits on different columns of the same row while catching true same-column conflicts with details', async () => {
+    const made = await postSave(WS, {
+      listId: 'leads', save_id: 'save_col_0', action_id: 'act_rec_col_0',
+      operations: [{
+        op: 'row.create', op_id: 'op_col_0',
+        row_ref: { kind: 'entity', id: 'tmp-col' }, list_id: 'leads',
+        initial_values: { name: 'PerCol Original', status: 'new', value: '1000 EUR' },
+      }],
+    });
+    const entityId = (made.json['id_mappings'] as Record<string, string>)['tmp-col']!;
+
+    const tMade = await postSave(WS, {
+      listId: 'tasks', save_id: 'save_col_t0', action_id: 'act_rec_col_t0',
+      operations: [{
+        op: 'row.create', op_id: 'op_col_t0',
+        row_ref: { kind: 'task', id: 'tmp-col-task' }, list_id: 'tasks',
+        initial_values: { title: 'Task PerCol' },
+      }],
+    });
+    const taskId = (tMade.json['id_mappings'] as Record<string, string>)['tmp-col-task']!;
+
+    // Both users load the same entity & task
+    const snapshot = await getLists(WS);
+    const leadRow = listById(snapshot, 'leads').rows.find((r) => r.id === entityId)!;
+    const taskRow = listById(snapshot, 'tasks').rows.find((r) => r.id === taskId)!;
+    const oldNameVer = leadRow.record_cells!['name']!.version;
+    const oldStatusVer = leadRow.record_cells!['status']!.version;
+    const oldValueVer = leadRow.record_cells!['value']!.version;
+    const oldTaskTitleVer = taskRow.record_cells!['title']!.version;
+    const oldTaskStatusVer = taskRow.record_cells!['status']!.version;
+
+    // User A edits status on lead & status on task (which bumps entity.updated_at & task.updated_at)
+    const userA = await postSave(WS, {
+      listId: 'leads', save_id: 'save_col_a', action_id: 'act_rec_col_a',
+      operations: [{
+        op: 'cell.set', op_id: 'op_col_a1',
+        row_ref: { kind: 'entity', id: entityId }, column_id: 'status',
+        value: 'warm', base_token: oldStatusVer,
+      }],
+    });
+    expect(userA.status).toBe(200);
+    const taskA = await postSave(WS, {
+      listId: 'tasks', save_id: 'save_col_ta', action_id: 'act_rec_col_ta',
+      operations: [{
+        op: 'cell.set', op_id: 'op_col_ta',
+        row_ref: { kind: 'task', id: taskId }, column_id: 'status',
+        value: 'done', base_token: oldTaskStatusVer,
+      }],
+    });
+    expect(taskA.status).toBe(200);
+
+    // User B edits DIFFERENT columns (name & value on lead; title on task) using pre-A versions -> MUST NOT false-conflict!
+    const userB = await postSave(WS, {
+      listId: 'leads', save_id: 'save_col_b', action_id: 'act_rec_col_b',
+      operations: [
+        {
+          op: 'cell.set', op_id: 'op_col_b1',
+          row_ref: { kind: 'entity', id: entityId }, column_id: 'name',
+          value: 'PerCol Renamed Cleanly', base_token: oldNameVer,
+        },
+        {
+          op: 'cell.set', op_id: 'op_col_b2',
+          row_ref: { kind: 'entity', id: entityId }, column_id: 'value',
+          value: '2500 EUR', base_token: oldValueVer,
+        },
+      ],
+    });
+    expect(userB.status).toBe(200);
+    const taskB = await postSave(WS, {
+      listId: 'tasks', save_id: 'save_col_tb', action_id: 'act_rec_col_tb',
+      operations: [{
+        op: 'cell.set', op_id: 'op_col_tb',
+        row_ref: { kind: 'task', id: taskId }, column_id: 'title',
+        value: 'Task PerCol Updated', base_token: oldTaskTitleVer,
+      }],
+    });
+    expect(taskB.status).toBe(200);
+
+    // User C tries a stale edit on the SAME column (status on lead, value on lead) -> MUST 409 with full details!
+    const statusConflict = await postSave(WS, {
+      listId: 'leads', save_id: 'save_col_c1', action_id: 'act_rec_col_c1',
+      operations: [{
+        op: 'cell.set', op_id: 'op_col_c1',
+        row_ref: { kind: 'entity', id: entityId }, column_id: 'status',
+        value: 'hot', base_token: oldStatusVer,
+      }],
+    });
+    expect(statusConflict.status).toBe(409);
+    const errObj = statusConflict.json['error'] as Record<string, unknown>;
+    const conflictDetail = (errObj['details'] as Record<string, unknown>)['conflict'] as Record<string, unknown>;
+    expect(conflictDetail).toMatchObject({
+      op_id: 'op_col_c1',
+      target_ref: { kind: 'entity', id: entityId },
+      column_id: 'status',
+      base_token: oldStatusVer,
+      current_value: 'warm',
+      current_display: 'warm',
+    });
+    expect(typeof conflictDetail['current_token']).toBe('string');
+    expect(typeof conflictDetail['updated_at']).toBe('string');
+
+    const quoteConflict = await postSave(WS, {
+      listId: 'leads', save_id: 'save_col_c2', action_id: 'act_rec_col_c2',
+      operations: [{
+        op: 'cell.set', op_id: 'op_col_c2',
+        row_ref: { kind: 'entity', id: entityId }, column_id: 'value',
+        value: '999 EUR', base_token: oldValueVer,
+      }],
+    });
+    expect(quoteConflict.status).toBe(409);
+    const qConflict = ((quoteConflict.json['error'] as Record<string, unknown>)['details'] as Record<string, unknown>)['conflict'] as Record<string, unknown>;
+    expect(qConflict['column_id']).toBe('value');
+    expect(qConflict['current_value']).toEqual({ amount: 250000, currency: 'EUR', role: 'offered' });
+    expect(qConflict['current_display']).toBe('2500 EUR (offered)');
+
+    // Assignee save and 409 conflict resolve display names via memberMap
+    const oldAssigneeVer = leadRow.record_cells!['assignee']!.version;
+    const assignSave = await postSave(WS, {
+      listId: 'leads', save_id: 'save_asg_1', action_id: 'act_rec_asg_1',
+      operations: [{
+        op: 'cell.set', op_id: 'op_asg_1',
+        row_ref: { kind: 'entity', id: entityId }, column_id: 'assignee',
+        value: TEAMMATE, base_token: oldAssigneeVer,
+      }],
+    });
+    expect(assignSave.status).toBe(200);
+    const asgAffected = (assignSave.json['affected_values'] as Array<{ column_id: string; value: unknown; display?: string }>)[0]!;
+    expect(asgAffected.value).toBe(TEAMMATE);
+    expect(asgAffected.display).toBe('Rec Tm');
+
+    const assignConflict = await postSave(WS, {
+      listId: 'leads', save_id: 'save_asg_c', action_id: 'act_rec_asg_c',
+      operations: [{
+        op: 'cell.set', op_id: 'op_asg_c',
+        row_ref: { kind: 'entity', id: entityId }, column_id: 'assignee',
+        value: OWNER, base_token: oldAssigneeVer,
+      }],
+    });
+    expect(assignConflict.status).toBe(409);
+    const aConflict = ((assignConflict.json['error'] as Record<string, unknown>)['details'] as Record<string, unknown>)['conflict'] as Record<string, unknown>;
+    expect(aConflict['current_value']).toBe(TEAMMATE);
+    expect(aConflict['current_display']).toBe('Rec Tm');
+  });
+
+  it('parses inline money shorthand cleanly and rejects invalid monetary strings', async () => {
+    const made = await postSave(WS, {
+      listId: 'leads', save_id: 'save_mny_0', action_id: 'act_rec_mny_0',
+      operations: [
+        {
+          op: 'row.create', op_id: 'op_mny_r',
+          row_ref: { kind: 'entity', id: 'tmp-mny' }, list_id: 'leads',
+          initial_values: { name: 'Money Shorthand Co' },
+        },
+        {
+          op: 'list.create', op_id: 'op_mny_cl',
+          list_id: 'mny_custom', name: 'Money Custom', source_kind: 'custom',
+        },
+        {
+          op: 'field.create', op_id: 'op_mny_cf',
+          field_id: 'fee', list_id: 'mny_custom', label: 'Fee', type: 'currency',
+        },
+        {
+          op: 'row.create', op_id: 'op_mny_cr',
+          row_ref: { kind: 'custom', id: 'row_mny_1' }, list_id: 'mny_custom',
+          initial_values: { fee: '€3,500' },
+        },
+      ],
+    });
+    expect(made.status).toBe(200);
+    const entityId = (made.json['id_mappings'] as Record<string, string>)['tmp-mny']!;
+
+    for (const [idx, input, expectedVal, expectedDisplay] of [
+      [1, '1500 EUR', { amount: 150000, currency: 'EUR', role: 'offered' }, '1500 EUR (offered)'],
+      [2, '€3,500', { amount: 350000, currency: 'EUR', role: 'offered' }, '3500 EUR (offered)'],
+      [3, '$3,500.50', { amount: 350050, currency: 'USD', role: 'offered' }, '3500.5 USD (offered)'],
+      [4, '3500', { amount: 350000, currency: 'USD', role: 'offered' }, '3500 USD (offered)'],
+    ] as const) {
+      const saved = await postSave(WS, {
+        listId: 'leads', save_id: `save_mny_${idx}`, action_id: `act_rec_mny_${idx}`,
+        operations: [{
+          op: 'cell.set', op_id: `op_mny_${idx}`,
+          row_ref: { kind: 'entity', id: entityId }, column_id: 'value',
+          value: input,
+        }],
+      });
+      expect(saved.status).toBe(200);
+      const affected = (saved.json['affected_values'] as Array<{ value: unknown; display?: string }>)[0]!;
+      expect(affected.value).toEqual(expectedVal);
+      expect(affected.display).toBe(expectedDisplay);
+    }
+
+    // Invalid inputs reject cleanly without corrupting state
+    const beforeRev = await revisionOf(WS);
+    for (const bad of ['abc', 'should-not-paste', '-100', '123foo']) {
+      const rejectedLead = await postSave(WS, {
+        listId: 'leads', save_id: `save_mny_bad_${bad}`, action_id: `act_rec_mny_bad_${bad}`,
+        operations: [{
+          op: 'cell.set', op_id: 'op_bad',
+          row_ref: { kind: 'entity', id: entityId }, column_id: 'value',
+          value: bad,
+        }],
+      });
+      expect(rejectedLead.status).toBe(400);
+
+      const rejectedCustom = await postSave(WS, {
+        listId: 'mny_custom', save_id: `save_mny_cbad_${bad}`, action_id: `act_rec_mny_cbad_${bad}`,
+        operations: [{
+          op: 'cell.set', op_id: 'op_cbad',
+          row_ref: { kind: 'custom', id: 'row_mny_1' }, column_id: 'fee',
+          value: bad,
+        }],
+      });
+      expect(rejectedCustom.status).toBe(400);
+    }
+    expect(await revisionOf(WS)).toBe(beforeRev);
+  });
+
+  it('streams live SSE records changes on save and agent activity, and revokes on membership removal', async () => {
+    const made = await postSave(WS, {
+      listId: 'leads', save_id: 'save_sse_0', action_id: 'act_rec_sse_0',
+      operations: [{
+        op: 'row.create', op_id: 'op_sse_0',
+        row_ref: { kind: 'entity', id: 'tmp-sse' }, list_id: 'leads',
+        initial_values: { name: 'SSE Live Lead' },
+      }],
+    });
+    const entityId = (made.json['id_mappings'] as Record<string, string>)['tmp-sse']!;
+
+    const sseRes = await handleGetRecords(
+      getRequest(WS, '?stream=sse'),
+      WENV,
+      WS,
+      'req-sse-test',
+    );
+    expect(sseRes.status).toBe(200);
+    expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    const readUntil = async (needle: string): Promise<string> => {
+      let acc = '';
+      for (let i = 0; i < 12; i++) {
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`Timed out waiting for '${needle}' in SSE stream (${acc})`)), 2500)),
+        ]);
+        if (chunk.done) break;
+        acc += decoder.decode(chunk.value, { stream: true });
+        if (acc.includes(needle)) return acc;
+      }
+      throw new Error(`Did not observe '${needle}' in SSE stream: ${acc}`);
+    };
+
+    const readyText = await readUntil('event: ready');
+    expect(readyText).toContain(`"workspace_id":"${WS}"`);
+
+    const liveSave = await postSave(WS, {
+      listId: 'leads', save_id: 'save_sse_live1', action_id: 'act_rec_sse_live1',
+      operations: [{
+        op: 'cell.set', op_id: 'op_sse_live1',
+        row_ref: { kind: 'entity', id: entityId }, column_id: 'name',
+        value: 'SSE Updated Lead',
+      }],
+    });
+    expect(liveSave.status).toBe(200);
+
+    const changedText = await readUntil('save_sse_live1');
+    expect(changedText).toContain('event: records_changed');
+    expect(changedText).toContain('"source":"records_batch"');
+    expect(changedText).toContain('SSE Updated Lead');
+
+    // Agent mutating step_finished broadcast wakes records SSE subscribers
+    liveChatBus.broadcast(WS, 'chat_sse_test', {
+      name: 'activity',
+      id: 1,
+      data: {
+        type: 'step_finished',
+        created_at: new Date().toISOString(),
+        payload: { tool_name: 'set_fields', status: 'succeeded' },
+      },
+    });
+    const agentText = await readUntil('"source":"agent"');
+    expect(agentText).toContain('"requires_refresh":true');
+    await reader.cancel();
+
+    // Membership revocation closes the records stream
+    let fakeNow = Date.now();
+    const revokedStream = createRecordsStream(env.DB, {
+      workspaceId: WS,
+      sessionToken: BEARER,
+      userId: OWNER,
+      heartbeatMs: 30,
+      maxStreamMs: 200_000,
+      now: () => fakeNow,
+    });
+    const rReader = revokedStream.body!.getReader();
+    const waitReady = await rReader.read();
+    expect(decoder.decode(waitReady.value)).toContain('retry:');
+    // Read initial ready event
+    let initAcc = '';
+    for (let i = 0; i < 4; i++) {
+      const part = await rReader.read();
+      if (part.done) break;
+      initAcc += decoder.decode(part.value);
+      if (initAcc.includes('event: ready')) break;
+    }
+    expect(initAcc).toContain('event: ready');
+    await env.DB.prepare(`DELETE FROM workspace_users WHERE workspace_id = ? AND user_id = ?`).bind(WS, OWNER).run();
+    fakeNow += 60_000;
+    let revokeAcc = '';
+    for (let i = 0; i < 6; i++) {
+      const part = await Promise.race([
+        rReader.read(),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for membership_revoked')), 1500)),
+      ]);
+      if (part.done) break;
+      revokeAcc += decoder.decode(part.value);
+      if (revokeAcc.includes('event: membership_revoked')) break;
+    }
+    expect(revokeAcc).toContain('event: membership_revoked');
+    // Restore OWNER membership cleanly so other assertions/cleanup stay intact
+    await env.DB.prepare(
+      `INSERT INTO workspace_users (workspace_id, user_id, role, joined_at, created_at, updated_at) VALUES (?, ?, 'owner', ?, ?, ?)`,
+    ).bind(WS, OWNER, NOW, NOW, NOW).run();
+    await rReader.cancel();
+  });
+
+  it('commits needs_clarification receipts cleanly without guard failures', async () => {
+    const first = await postSave(WS, {
+      listId: 'leads', save_id: 'save_clar_0', action_id: 'act_rec_clar_0',
+      operations: [{
+        op: 'row.create', op_id: 'op_clar_0',
+        row_ref: { kind: 'entity', id: 'tmp-clar0' }, list_id: 'leads',
+        initial_values: { name: 'Nordic Studio' },
+      }],
+    });
+    expect(first.status).toBe(200);
+    const entityId = (first.json['id_mappings'] as Record<string, string>)['tmp-clar0']!;
+    const revBefore = await revisionOf(WS);
+    const guardsBefore = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ledger_guards`).first<{ n: number }>();
+
+    const ambiguous = await postSave(WS, {
+      listId: 'leads', save_id: 'save_clar_1', action_id: 'act_rec_clar_1',
+      operations: [{
+        op: 'cell.set', op_id: 'op_clar_1',
+        row_ref: { kind: 'entity', id: entityId }, column_id: 'status',
+        value: 'closed',
+      }],
+    });
+    expect(ambiguous.status).toBe(422);
+    expect((ambiguous.json['error'] as Record<string, unknown>)['code']).toBe('needs_clarification');
+    expect(await revisionOf(WS)).toBe(revBefore);
+
+    const guardsAfter = await env.DB.prepare(`SELECT COUNT(*) AS n FROM ledger_guards`).first<{ n: number }>();
+    expect(Number(guardsAfter?.n ?? -1)).toBe(Number(guardsBefore?.n ?? -2));
+    const receipt = await env.DB.prepare(
+      `SELECT result_status FROM action_receipts WHERE workspace_id = ? AND action_id = ?`,
+    ).bind(WS, 'act_rec_clar_1').first<{ result_status: string }>();
+    expect(receipt?.result_status).toBe('needs_clarification');
   });
 });

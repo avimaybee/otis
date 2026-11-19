@@ -14,6 +14,7 @@ import type {
 } from '@otis/contracts';
 import { DOCUMENT_BOUNDS } from '@otis/contracts';
 import { renderDocumentToPdf } from './pdfRenderer.js';
+import { dirtyRetrievalSourceStatement, publishRetrievalHint } from '../retrieval/index.js';
 
 interface DraftPayload {
   title: string;
@@ -468,6 +469,8 @@ async function recordDocumentActivity(
           payload,
         },
       });
+      const { notifyActorChatActivity } = await import('../dispatchHint.js');
+      await notifyActorChatActivity(env, workspaceId, chatId);
     } catch {
       // Live delivery is best effort once durable state exists.
     }
@@ -491,6 +494,8 @@ async function recordDocumentActivity(
         payload,
       },
     });
+    const { notifyActorChatActivity } = await import('../dispatchHint.js');
+    await notifyActorChatActivity(env, workspaceId, chatId);
   } catch {
     // Live delivery is best effort once durable state exists.
   }
@@ -590,7 +595,14 @@ export async function publishDocument(
        SET current_revision_id = ?, updated_at = ?
        WHERE id = ? AND workspace_id = ?`
     ).bind(args.revision_id, now, args.document_id, workspaceId),
+    dirtyRetrievalSourceStatement(env.DB, {
+      workspaceId,
+      sourceKind: 'generated_document',
+      sourceId: args.document_id,
+      sourceUpdatedAt: now,
+    }),
   ]);
+  publishRetrievalHint(undefined, env, workspaceId);
 
   if (shouldRenderPdf && env.DISPATCH_QUEUE) {
     await env.DISPATCH_QUEUE.send({

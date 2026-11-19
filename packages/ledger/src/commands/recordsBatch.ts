@@ -18,14 +18,24 @@ import type {
   LedgerEvent,
   RecordRef,
   RecordValue,
+  RecordsConflictDetail,
   TaskDue,
   TaskStatus,
   LeadStatus,
 } from '@otis/contracts';
-import { validateRecordEdit, validateRecordValue } from '@otis/contracts';
+import {
+  collectCalculationRefs,
+  currencyFractionDigits,
+  fieldStorageType,
+  isPropertyVersionToken,
+  parseQuoteAmount,
+  propertyCellVersion,
+  taskDueVersionKey,
+  validateRecordEdit,
+  validateRecordValue,
+} from '@otis/contracts';
 import type { LedgerCommandContext, LedgerProjectionState, RecordsBatchArgs } from '../types.js';
 import { createLedgerEvent } from './events.js';
-import { collectCalculationRefs, fieldStorageType } from '@otis/contracts';
 import { formatQuoteText } from '../reducers/fields.js';
 import { reduceRecords, ensureRecordsState } from '../reducers/records.js';
 import { reduceEntity } from '../reducers/entities.js';
@@ -42,13 +52,7 @@ import { handleReviseInteraction, handleRemoveInteraction } from './interactions
 export interface RecordsBatchResultData {
   save_id: string;
   affected_count: number;
-  conflict?: {
-    op_id: string;
-    target_ref: RecordRef;
-    base_token?: string;
-    current_token?: string;
-    reason: string;
-  };
+  conflict?: RecordsConflictDetail;
   affected_values?: Array<{ row_ref: RecordRef; column_id: string; value: RecordValue; version: string }>;
   id_mappings?: Record<string, string>;
 }
@@ -77,7 +81,7 @@ function resolveBinding(
   if (listId === 'leads' || rowRefKind === 'entity') {
     if (normalized === 'name') return { kind: 'entity_property', property: 'name' };
     if (normalized === 'status') return { kind: 'entity_property', property: 'status' };
-    if (normalized === 'assigned_user_id' || normalized === 'owner') {
+    if (normalized === 'assigned_user_id' || normalized === 'owner' || normalized === 'assignee') {
       return { kind: 'entity_property', property: 'assigned_user_id' };
     }
     if (normalized === 'phone') return { kind: 'entity_contact', method: 'phone' };
@@ -147,11 +151,39 @@ function readOnlyColumnMessage(listId: string, columnId: string): string | null 
  * otherwise. Display-formatted text (symbols, role words) is not
  * reverse-parsed: those cells need the typed quote editor, not a guess.
  */
+const CURRENCY_SYMBOL_MAP: Record<string, string> = {
+  '€': 'EUR',
+  '$': 'USD',
+  '£': 'GBP',
+  '¥': 'JPY',
+  '₹': 'INR',
+};
+
+const SUPPORTED_ISO_CURRENCIES: ReadonlySet<string> | null =
+  typeof Intl !== 'undefined' && typeof Intl.supportedValuesOf === 'function'
+    ? new Set(Intl.supportedValuesOf('currency').map((code) => code.toUpperCase()))
+    : null;
+
+function normalizeGroupedDecimal(numRaw: string): string | null {
+  if (/^\d+(?:\.\d+)?$/.test(numRaw)) return numRaw;
+  if (/^\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(numRaw)) return numRaw.replace(/,/g, '');
+  return null;
+}
+
+/**
+ * Parse a semantic quote/money value or inline human shorthand ("1500 EUR",
+ * "€3,500", "$3,500.50", "3500", "1500 EUR (expected)") into minor-unit
+ * { amount, currency, role }, rejecting non-monetary text cleanly.
+ */
 function toQuotePayload(
   value: RecordValue,
   defaultCurrency: string,
-): { payload?: Record<string, unknown>; error?: string } {
-  if (typeof value === 'object' && value !== null && 'amount' in value && 'currency' in value) {
+): { payload?: { amount: number; currency: string; role: 'offered' | 'expected' }; error?: string } {
+  const fallbackCurrency = /^[A-Za-z]{3}$/.test(defaultCurrency.trim())
+    ? defaultCurrency.trim().toUpperCase()
+    : 'USD';
+
+  if (typeof value === 'object' && value !== null && !Array.isArray(value) && 'amount' in value && 'currency' in value) {
     const amount = (value as { amount?: unknown }).amount;
     const currency = (value as { currency?: unknown }).currency;
     const role = (value as { role?: unknown }).role;
@@ -166,25 +198,167 @@ function toQuotePayload(
     }
     return {
       payload: {
-        amount,
-        currency: (currency as string).trim().toUpperCase(),
+        amount: amount as number,
+        currency: currency.trim().toUpperCase(),
         role: role === 'expected' ? 'expected' : 'offered',
       },
     };
   }
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value < 0) return { error: 'Quote value must be a non-negative number.' };
-    return { payload: { amount: Math.round(value), currency: defaultCurrency, role: 'offered' } };
+    return { payload: { amount: Math.round(value), currency: fallbackCurrency, role: 'offered' } };
   }
   if (typeof value === 'string') {
-    if (value.trim() === '') return { error: 'Quote value must not be empty.' };
-    const numeric = Number(value.replace(/[^0-9.-]+/g, ''));
-    if (!Number.isFinite(numeric) || numeric < 0) {
+    let text = value.trim();
+    if (text === '') return { error: 'Quote value must not be empty.' };
+    let role: 'offered' | 'expected' = 'offered';
+    const roleMatch = /^(.*?)\s*\(\s*(offered|expected)\s*\)\s*$/i.exec(text);
+    if (roleMatch) {
+      role = roleMatch[2]!.toLowerCase() === 'expected' ? 'expected' : 'offered';
+      text = roleMatch[1]!.trim();
+    }
+    if (!text || /[()-]/.test(text)) {
       return { error: `Cannot read a quote amount from '${value.slice(0, 80)}'.` };
     }
-    return { payload: { amount: Math.round(numeric * 100), currency: defaultCurrency, role: 'offered' } };
+
+    const match = /^(?:([€$£¥₹]|[A-Za-z]{3})\s*)?([0-9][0-9.,]*)(?:\s*([€$£¥₹]|[A-Za-z]{3}))?$/.exec(text);
+    if (!match) {
+      return { error: `Cannot read a quote amount from '${value.slice(0, 80)}'.` };
+    }
+    const prefixCurrency = match[1];
+    const numRaw = match[2]!;
+    const suffixCurrency = match[3];
+    if (prefixCurrency && suffixCurrency) {
+      return { error: `Cannot read a quote amount from '${value.slice(0, 80)}'.` };
+    }
+    const decimalText = normalizeGroupedDecimal(numRaw);
+    if (!decimalText) {
+      return { error: `Cannot read a quote amount from '${value.slice(0, 80)}'.` };
+    }
+
+    const rawCurrency = prefixCurrency ?? suffixCurrency;
+    let currency = fallbackCurrency;
+    if (rawCurrency) {
+      if (CURRENCY_SYMBOL_MAP[rawCurrency]) {
+        currency = CURRENCY_SYMBOL_MAP[rawCurrency];
+      } else {
+        const upper = rawCurrency.toUpperCase();
+        if (!/^[A-Z]{3}$/.test(upper) || (SUPPORTED_ISO_CURRENCIES && !SUPPORTED_ISO_CURRENCIES.has(upper))) {
+          return { error: `Cannot read a currency code from '${value.slice(0, 80)}'.` };
+        }
+        currency = upper;
+      }
+    }
+
+    const amount = parseQuoteAmount(decimalText, currency);
+    if (amount === null || amount < 0) {
+      return { error: `Quote precision exceeds ${currencyFractionDigits(currency)} decimal places for ${currency}.` };
+    }
+    return { payload: { amount, currency, role } };
   }
   return { error: 'Quote value must be a currency object, a number, or numeric text.' };
+}
+
+function currencyFromJsonString(jsonStr: string | null | undefined): string | null {
+  if (!jsonStr) return null;
+  try {
+    const parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+    if (typeof parsed['currency'] === 'string' && /^[A-Za-z]{3}$/.test(parsed['currency'].trim())) {
+      return parsed['currency'].trim().toUpperCase();
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return null;
+}
+
+function latestActiveInteraction(
+  state: LedgerProjectionState,
+  entityId: string,
+  kind: 'note' | 'quote',
+) {
+  let latest: NonNullable<ReturnType<LedgerProjectionState['interactions']['get']>> | null = null;
+  for (const row of state.interactions.values()) {
+    if (row.entity_id !== entityId || row.kind !== kind || row.state !== 'active') continue;
+    if (!latest || row.occurred_at >= latest.occurred_at) {
+      latest = row;
+    }
+  }
+  return latest;
+}
+
+function interactionCurrentValue(
+  row: NonNullable<ReturnType<LedgerProjectionState['interactions']['get']>>,
+): RecordValue | undefined {
+  if (!row.head_value_json) return undefined;
+  try {
+    const head = JSON.parse(row.head_value_json) as Record<string, unknown>;
+    if (row.kind === 'quote' && typeof head['amount'] === 'number' && typeof head['currency'] === 'string') {
+      return {
+        amount: head['amount'],
+        currency: head['currency'].toUpperCase(),
+        role: head['role'] === 'expected' ? 'expected' : 'offered',
+      };
+    }
+    const text = head['text'] ?? head['summary'] ?? head['notes'];
+    return typeof text === 'string' ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractFieldRecordValue(
+  stored: { value_text: string | null; value_json: string | null },
+  valueType?: string,
+): RecordValue {
+  if (stored.value_json) {
+    try {
+      return JSON.parse(stored.value_json) as RecordValue;
+    } catch {
+      // fall back to text
+    }
+  }
+  if (stored.value_text !== null) {
+    if (valueType === 'number') {
+      const n = Number(stored.value_text);
+      if (Number.isFinite(n)) return n;
+    }
+    if (valueType === 'boolean') {
+      if (stored.value_text === 'true') return true;
+      if (stored.value_text === 'false') return false;
+    }
+    return stored.value_text;
+  }
+  return null;
+}
+
+function existingQuoteCurrency(
+  workspaceId: string,
+  state: LedgerProjectionState,
+  rowRef: RecordRef,
+  rowId: string,
+  columnId: string,
+  binding: CellBinding,
+): string {
+  if (binding.kind === 'interaction') {
+    if (rowRef.kind === 'interaction') {
+      return currencyFromJsonString(state.interactions.get(rowId)?.head_value_json) ?? 'USD';
+    }
+    const latest = latestActiveInteraction(state, rowId, 'quote');
+    const fromInter = currencyFromJsonString(latest?.head_value_json);
+    if (fromInter) return fromInter;
+    const legacy = state.fields.get(`${rowId}:quote`)
+      ?? state.fields.get(`${rowId}:value`)
+      ?? state.fields.get(`${rowId}:deal_value`);
+    return currencyFromJsonString(legacy?.value_json) ?? 'USD';
+  }
+  if (binding.kind === 'entity_field') {
+    return currencyFromJsonString(state.fields.get(`${rowId}:${binding.field_name}`)?.value_json) ?? 'USD';
+  }
+  if (binding.kind === 'custom_row_value') {
+    return currencyFromJsonString(state.recordsValues?.get(`${workspaceId}:${rowId}:${columnId}`)?.value_json) ?? 'USD';
+  }
+  return 'USD';
 }
 
 /** Semantic equality between a stored field row and an incoming value. */
@@ -201,35 +375,7 @@ function fieldValueEquals(
   return current.value_json === JSON.stringify(value);
 }
 
-/**
- * Latest active formatted head for an entity's quotes, used to recognize
- * identical re-saves. Null when the entity has no quote or its head cannot
- * be read, in which case the write applies. Latest notes always append a
- * new entry (there is no in-place value to converge on), so they skip this.
- */
-function latestInteractionText(
-  state: LedgerProjectionState,
-  entityId: string,
-  kind: 'note' | 'quote',
-): string | null {
-  let latest: { occurred_at: string; text: string } | null = null;
-  for (const row of state.interactions.values()) {
-    if (row.entity_id !== entityId || row.kind !== kind || row.state !== 'active' || !row.head_value_json) continue;
-    try {
-      const head = JSON.parse(row.head_value_json) as Record<string, unknown>;
-      const text = kind === 'note'
-        ? String(head['text'] ?? head['summary'] ?? head['notes'] ?? '')
-        : (typeof head['amount'] === 'number' && typeof head['currency'] === 'string'
-          ? formatQuoteText(head['amount'], head['currency'], String(head['role'] ?? 'offered'))
-          : '');
-      if (!text) continue;
-      if (!latest || row.occurred_at >= latest.occurred_at) latest = { occurred_at: row.occurred_at, text };
-    } catch {
-      continue;
-    }
-  }
-  return latest?.text ?? null;
-}
+  // Keep unused function clean: semantic latest quote comparison uses latestActiveInteraction + interactionCurrentValue.
 
 /**
  * True when a cell.set would change nothing, so the batch can skip it
@@ -258,7 +404,13 @@ function isNoopCellEdit(
   if (binding.kind === 'entity_field') {
     const field = state.fields.get(`${rowId}:${binding.field_name}`);
     if (!field) return value === null;
-    return fieldValueEquals(field, value);
+    const def = state.fieldDefinitions?.get(`${workspaceId}:${binding.field_name}`);
+    let comparable = value;
+    if ((def?.value_type === 'currency' || binding.field_name === 'quote' || binding.field_name === 'value' || binding.field_name === 'deal_value') && value !== null) {
+      const quote = toQuotePayload(value, currencyFromJsonString(field.value_json) ?? 'USD');
+      if (quote.payload) comparable = quote.payload as RecordValue;
+    }
+    return fieldValueEquals(field, comparable);
   }
   if (binding.kind === 'entity_contact') {
     const contacts = [...(state.contacts?.values() ?? [])].filter(
@@ -318,22 +470,27 @@ function isNoopCellEdit(
     return false;
   }
   if (binding.kind === 'interaction' && binding.property === 'latest_quote') {
-    const latest = latestInteractionText(state, rowId, 'quote');
-    if (latest === null) return false;
-    if (typeof value === 'string') return latest === value;
-    const quote = toQuotePayload(value, '');
-    if (!quote.payload) return false;
-    const payload = quote.payload as { amount?: unknown; currency?: unknown; role?: unknown };
+    const latestRow = latestActiveInteraction(state, rowId, 'quote');
+    const currentVal = latestRow ? interactionCurrentValue(latestRow) : undefined;
+    if (!currentVal || typeof currentVal !== 'object' || !('amount' in currentVal)) return false;
+    const parsed = toQuotePayload(value, currentVal.currency);
+    if (!parsed.payload) return false;
     return (
-      typeof payload.amount === 'number' &&
-      typeof payload.currency === 'string' &&
-      latest === formatQuoteText(payload.amount, payload.currency, String(payload.role ?? 'offered'))
+      parsed.payload.amount === currentVal.amount &&
+      parsed.payload.currency === currentVal.currency &&
+      parsed.payload.role === (currentVal.role ?? 'offered')
     );
   }
   if (binding.kind === 'custom_row_value') {
     const current = state.recordsValues?.get(`${workspaceId}:${rowId}:${columnId}`);
     if (!current) return value === null;
-    return fieldValueEquals(current, value);
+    const def = state.fieldDefinitions?.get(`${workspaceId}:${columnId}`);
+    let comparable = value;
+    if (def?.value_type === 'currency' && value !== null) {
+      const quote = toQuotePayload(value, currencyFromJsonString(current.value_json) ?? 'USD');
+      if (quote.payload) comparable = quote.payload as RecordValue;
+    }
+    return fieldValueEquals(current, comparable);
   }
   return false;
 }
@@ -388,8 +545,11 @@ function conflictOutcome(
   run: BatchRunner,
   opId: string,
   targetRef: RecordRef,
+  columnId: string,
   baseToken: string,
   currentToken: string,
+  currentValue?: RecordValue,
+  updatedAt?: string | null,
 ): { result: CommandResult<RecordsBatchResultData>; events: LedgerEvent[] } {
   return {
     result: {
@@ -402,8 +562,11 @@ function conflictOutcome(
         conflict: {
           op_id: opId,
           target_ref: targetRef,
+          column_id: columnId,
           base_token: baseToken,
           current_token: currentToken,
+          ...(currentValue !== undefined ? { current_value: currentValue } : {}),
+          ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
           reason: 'Concurrent modification.',
         },
       },
@@ -412,13 +575,26 @@ function conflictOutcome(
   };
 }
 
+function structuredTaskDue(task: {
+  due_kind: string | null;
+  due_local_date: string | null;
+  due_instant: string | null;
+  due_timezone: string | null;
+}): RecordValue {
+  if ((task.due_kind === 'date' || task.due_kind === 'date_only') && task.due_local_date && task.due_timezone) {
+    return { kind: 'date', local_date: task.due_local_date, timezone: task.due_timezone };
+  }
+  if (task.due_kind === 'instant' && task.due_instant && task.due_timezone) {
+    return { kind: 'instant', at: task.due_instant, timezone: task.due_timezone };
+  }
+  return null;
+}
+
 /**
  * Compare the submitted base precondition against the loaded current state.
  * Different-cell progress never conflicts: only the touched cell is
- * compared. A base matches when it equals the current version token OR the
- * current semantic value (legacy drafts send base values, newer readers
- * send version tokens). Same-millisecond timestamp collisions can never
- * hide a genuine value change.
+ * compared using per-property version tokens (or semantic base values for
+ * legacy drafts). Editing unrelated columns on the same row succeeds.
  */
 function checkBaseConflict(
   run: BatchRunner,
@@ -432,61 +608,167 @@ function checkBaseConflict(
   if (!baseToken) return null;
   let token: string | null = null;
   let values: string[] = [];
+  let currentValue: RecordValue | undefined;
+  let updatedAt: string | null | undefined;
+
   if (binding.kind === 'entity_property') {
     const entity = run.state.entities.get(rowId);
     if (!entity) return null;
-    token = entity.updated_at;
-    values = [
-      binding.property === 'name' ? entity.name
-        : binding.property === 'status' ? entity.status
-          : (entity.assigned_user_id ?? ''),
-    ];
+    const propVal = binding.property === 'name'
+      ? entity.name
+      : binding.property === 'status'
+        ? (entity.status || 'new')
+        : (entity.assigned_user_id ?? null);
+    token = propertyCellVersion('entity', binding.property, propVal);
+    currentValue = propVal;
+    updatedAt = entity.updated_at;
+    values = [propVal === null ? '' : String(propVal)];
   } else if (binding.kind === 'entity_field') {
+    const entity = run.state.entities.get(rowId);
+    if (!entity) return null;
     const field = run.state.fields.get(`${rowId}:${binding.field_name}`);
-    if (!field) return null;
-    token = field.updated_at;
-    values = [field.value_text ?? '', field.value_json ?? ''];
+    const def = run.state.fieldDefinitions?.get(`${run.context.workspace_id}:${binding.field_name}`);
+    if (field) {
+      token = field.updated_at || entityUpdatedFallback(run, rowId);
+      currentValue = extractFieldRecordValue(field, def?.value_type);
+      values = [field.value_text ?? '', field.value_json ?? ''];
+      updatedAt = field.updated_at;
+    } else {
+      token = propertyCellVersion('entity_field', binding.field_name, null);
+      currentValue = null;
+      values = [];
+      updatedAt = null;
+    }
   } else if (binding.kind === 'entity_contact') {
     const contacts = [...(run.state.contacts?.values() ?? [])].filter(
       (c) => c.entity_id === rowId && c.method === binding.method && c.state === 'active',
     );
-    if (contacts.length === 0) return null;
-    const displayed = contacts.find((c) => (c as unknown as { is_primary?: boolean }).is_primary) ?? contacts[0]!;
-    token = displayed.updated_at ?? entityUpdatedFallback(run, rowId);
-    values = contacts.map((c) => c.value);
+    if (contacts.length > 0) {
+      const displayed = contacts.find((c) => (c as unknown as { is_primary?: boolean }).is_primary) ?? contacts[0]!;
+      token = displayed.updated_at ?? entityUpdatedFallback(run, rowId);
+      currentValue = displayed.value;
+      values = contacts.map((c) => c.value);
+      updatedAt = displayed.updated_at ?? null;
+    } else {
+      const legacy = run.state.fields.get(`${rowId}:${binding.method}`);
+      if (legacy) {
+        token = legacy.updated_at || entityUpdatedFallback(run, rowId);
+        currentValue = extractFieldRecordValue(legacy);
+        values = [legacy.value_text ?? '', legacy.value_json ?? ''];
+        updatedAt = legacy.updated_at;
+      } else {
+        token = propertyCellVersion('entity_contact', binding.method, null);
+        currentValue = null;
+        values = [];
+        updatedAt = null;
+      }
+    }
   } else if (binding.kind === 'task_property') {
     const task = run.state.tasks.get(binding.task_id || rowId);
     if (!task) return null;
-    token = task.updated_at;
+    const propVal = binding.property === 'title'
+      ? task.title
+      : binding.property === 'status'
+        ? task.status
+        : binding.property === 'assignee_user_id'
+          ? (task.assignee_user_id ?? null)
+          : taskDueVersionKey(task.due_kind, task.due_local_date, task.due_instant, task.due_timezone);
+    token = propertyCellVersion('task', binding.property, propVal);
+    currentValue = binding.property === 'due' ? structuredTaskDue(task) : propVal;
+    updatedAt = task.updated_at;
     values = [
-      binding.property === 'title' ? task.title
-        : binding.property === 'status' ? task.status
-          : binding.property === 'assignee_user_id' ? (task.assignee_user_id ?? '')
-            : taskDueFingerprint(task),
+      binding.property === 'due'
+        ? taskDueFingerprint(task)
+        : (propVal === null ? '' : String(propVal)),
     ];
   } else if (binding.kind === 'draft_property') {
     const draft = run.state.drafts.get(binding.draft_id || rowId);
     if (!draft) return null;
-    token = draft.updated_at;
-    values = [
-      binding.property === 'content_text' ? draft.content_text
-        : binding.property === 'channel' ? draft.channel
-          : (draft.recipient_address ?? ''),
-    ];
-  } else if (binding.kind === 'interaction' && rowRef.kind === 'interaction') {
-    const row = run.state.interactions.get(rowId);
-    if (!row) return null;
-    token = row.head_event_id;
-    values = [interactionHeadText(row.head_value_json)];
+    const propVal = binding.property === 'content_text'
+      ? draft.content_text
+      : binding.property === 'channel'
+        ? draft.channel
+        : (draft.recipient_address ?? null);
+    token = propertyCellVersion('draft', binding.property, propVal);
+    currentValue = propVal;
+    updatedAt = draft.updated_at;
+    values = [propVal === null ? '' : String(propVal)];
+  } else if (binding.kind === 'interaction') {
+    if (rowRef.kind === 'interaction') {
+      const row = run.state.interactions.get(rowId);
+      if (!row) return null;
+      token = row.head_event_id;
+      currentValue = interactionCurrentValue(row);
+      updatedAt = row.updated_at;
+      values = [
+        typeof currentValue === 'string'
+          ? currentValue
+          : (currentValue && typeof currentValue === 'object' && 'amount' in currentValue
+            ? formatQuoteText(currentValue.amount, currentValue.currency, currentValue.role ?? 'offered')
+            : interactionHeadText(row.head_value_json)),
+      ];
+    } else {
+      const kind = binding.property === 'latest_quote'
+        ? 'quote'
+        : binding.property === 'latest_note'
+          ? 'note'
+          : null;
+      if (kind) {
+        const latest = latestActiveInteraction(run.state, rowId, kind);
+        if (latest) {
+          token = latest.head_event_id;
+          currentValue = interactionCurrentValue(latest);
+          updatedAt = latest.updated_at;
+          values = [
+            typeof currentValue === 'string'
+              ? currentValue
+              : (currentValue && typeof currentValue === 'object' && 'amount' in currentValue
+                ? formatQuoteText(currentValue.amount, currentValue.currency, currentValue.role ?? 'offered')
+                : interactionHeadText(latest.head_value_json)),
+          ];
+        } else {
+          const legacy = kind === 'quote'
+            ? (run.state.fields.get(`${rowId}:quote`)
+              ?? run.state.fields.get(`${rowId}:value`)
+              ?? run.state.fields.get(`${rowId}:deal_value`))
+            : (run.state.fields.get(`${rowId}:notes`)
+              ?? run.state.fields.get(`${rowId}:note`));
+          if (legacy) {
+            token = legacy.updated_at || entityUpdatedFallback(run, rowId);
+            currentValue = extractFieldRecordValue(legacy);
+            values = [legacy.value_text ?? '', legacy.value_json ?? ''];
+            updatedAt = legacy.updated_at;
+          } else {
+            token = propertyCellVersion('interaction', binding.property, null);
+            currentValue = null;
+            values = [];
+            updatedAt = null;
+          }
+        }
+      }
+    }
   } else if (binding.kind === 'custom_row_value') {
     const current = run.state.recordsValues?.get(`${run.context.workspace_id}:${rowId}:${columnId}`);
-    if (!current) return null;
-    token = current.updated_at;
-    values = [current.value_text ?? '', current.value_json ?? ''];
+    const def = run.state.fieldDefinitions?.get(`${run.context.workspace_id}:${columnId}`);
+    if (current) {
+      token = current.updated_at;
+      currentValue = extractFieldRecordValue(current, def?.value_type);
+      values = [current.value_text ?? '', current.value_json ?? ''];
+      updatedAt = current.updated_at;
+    } else {
+      token = propertyCellVersion('custom_row_value', columnId, null);
+      currentValue = null;
+      values = [];
+      updatedAt = null;
+    }
   }
+
   if (token === null) return null;
-  if (baseToken === token || values.includes(baseToken)) return null;
-  return conflictOutcome(run, opId, rowRef, baseToken, token);
+  const matched = isPropertyVersionToken(baseToken)
+    ? baseToken === token
+    : (baseToken === token || values.includes(baseToken));
+  if (matched) return null;
+  return conflictOutcome(run, opId, rowRef, columnId, baseToken, token, currentValue, updatedAt);
 }
 
 function entityUpdatedFallback(run: BatchRunner, rowId: string): string | null {
@@ -544,34 +826,68 @@ function bindingVersion(
   binding: CellBinding,
 ): string {
   if (binding.kind === 'entity_property') {
-    return state.entities.get(rowId)?.updated_at ?? String(Date.now());
+    const entity = state.entities.get(rowId);
+    if (!entity) return propertyCellVersion('entity', binding.property, null);
+    const propVal = binding.property === 'name'
+      ? entity.name
+      : binding.property === 'status'
+        ? (entity.status || 'new')
+        : (entity.assigned_user_id ?? null);
+    return propertyCellVersion('entity', binding.property, propVal);
   }
   if (binding.kind === 'entity_field') {
     return state.fields.get(`${rowId}:${binding.field_name}`)?.updated_at
-      ?? state.entities.get(rowId)?.updated_at
-      ?? String(Date.now());
+      ?? propertyCellVersion('entity_field', binding.field_name, null);
   }
   if (binding.kind === 'entity_contact') {
     const contacts = [...(state.contacts?.values() ?? [])].filter(
       (c) => c.entity_id === rowId && c.method === binding.method && c.state === 'active',
     );
     const displayed = contacts.find((c) => (c as unknown as { is_primary?: boolean }).is_primary) ?? contacts[0];
-    return displayed?.updated_at ?? state.entities.get(rowId)?.updated_at ?? String(Date.now());
+    return displayed?.updated_at
+      ?? state.fields.get(`${rowId}:${binding.method}`)?.updated_at
+      ?? propertyCellVersion('entity_contact', binding.method, null);
   }
   if (binding.kind === 'task_property') {
-    return state.tasks.get(binding.task_id || rowId)?.updated_at ?? String(Date.now());
+    const task = state.tasks.get(binding.task_id || rowId);
+    if (!task) return propertyCellVersion('task', binding.property, null);
+    const propVal = binding.property === 'title'
+      ? task.title
+      : binding.property === 'status'
+        ? task.status
+        : binding.property === 'assignee_user_id'
+          ? (task.assignee_user_id ?? null)
+          : taskDueVersionKey(task.due_kind, task.due_local_date, task.due_instant, task.due_timezone);
+    return propertyCellVersion('task', binding.property, propVal);
   }
   if (binding.kind === 'draft_property') {
-    return state.drafts.get(binding.draft_id || rowId)?.updated_at ?? String(Date.now());
+    const draft = state.drafts.get(binding.draft_id || rowId);
+    if (!draft) return propertyCellVersion('draft', binding.property, null);
+    const propVal = binding.property === 'content_text'
+      ? draft.content_text
+      : binding.property === 'channel'
+        ? draft.channel
+        : (draft.recipient_address ?? null);
+    return propertyCellVersion('draft', binding.property, propVal);
   }
   if (binding.kind === 'interaction') {
     if (rowRef.kind === 'interaction') {
       return state.interactions.get(rowId)?.head_event_id ?? String(Date.now());
     }
-    return state.entities.get(rowId)?.updated_at ?? String(Date.now());
+    const kind = binding.property === 'latest_quote'
+      ? 'quote'
+      : binding.property === 'latest_note'
+        ? 'note'
+        : null;
+    if (kind) {
+      const latest = latestActiveInteraction(state, rowId, kind);
+      if (latest) return latest.head_event_id;
+    }
+    return propertyCellVersion('interaction', binding.property, null);
   }
   if (binding.kind === 'custom_row_value') {
-    return state.recordsValues?.get(`${workspaceId}:${rowId}:${columnId}`)?.updated_at ?? String(Date.now());
+    return state.recordsValues?.get(`${workspaceId}:${rowId}:${columnId}`)?.updated_at
+      ?? propertyCellVersion('custom_row_value', columnId, null);
   }
   return String(Date.now());
 }
@@ -663,22 +979,43 @@ function applyCellValue(
     run.events.push(...res.events);
     run.currentSeq += res.events.length;
     if (res.nextState) run.state = res.nextState;
-    trackAppliedForBinding(run, rowRef, rowId, columnId, binding, value);
+    const updatedEntity = run.state.entities.get(rowId);
+    const trackedValue: RecordValue = binding.property === 'status'
+      ? (updatedEntity?.status ?? (typeof value === 'string' ? value.trim().toLowerCase() : value))
+      : (updatedEntity?.assigned_user_id ?? (value === null ? null : String(value)));
+    trackAppliedForBinding(run, rowRef, rowId, columnId, binding, trackedValue);
     return null;
   }
 
   if (binding.kind === 'entity_field') {
+    const def = run.state.fieldDefinitions?.get(`${context.workspace_id}:${binding.field_name}`);
+    const existingField = run.state.fields.get(`${rowId}:${binding.field_name}`);
+    let writeValue = value;
+    if (
+      writeValue !== null &&
+      (def?.value_type === 'currency' || binding.field_name === 'quote' || binding.field_name === 'value' || binding.field_name === 'deal_value')
+    ) {
+      const parsed = toQuotePayload(
+        writeValue,
+        existingQuoteCurrency(context.workspace_id, run.state, rowRef, rowId, columnId, binding),
+      );
+      if (!parsed.payload) return fail(parsed.error ?? 'Invalid currency amount.');
+      writeValue = parsed.payload as RecordValue;
+    }
     const res = handleSetField(run.context, run.state, run.currentSeq, {
       entity_id: rowId,
       field_name: binding.field_name,
-      value,
+      value: writeValue,
+      ...(existingField?.state === 'clear' && existingField.source_event_id
+        ? { supersedes_event_id: existingField.source_event_id }
+        : {}),
     });
     const propagated = propagateSubResult(res.result);
     if (propagated) return propagated;
     run.events.push(...res.events);
     run.currentSeq += res.events.length;
     if (res.nextState) run.state = res.nextState;
-    trackAppliedForBinding(run, rowRef, rowId, columnId, binding, value);
+    trackAppliedForBinding(run, rowRef, rowId, columnId, binding, writeValue);
     return null;
   }
 
@@ -786,7 +1123,10 @@ function applyCellValue(
         if (!value.trim()) return fail('Note text must not be empty. Remove the entry instead of clearing it.');
         payload = { text: value };
       } else if (interRow.kind === 'quote') {
-        const quote = toQuotePayload(value, 'USD');
+        const quote = toQuotePayload(
+          value,
+          existingQuoteCurrency(context.workspace_id, run.state, rowRef, rowId, columnId, binding),
+        );
         if (!quote.payload) return fail(quote.error ?? 'Invalid quote value.');
         payload = quote.payload;
       } else if (typeof value === 'string') {
@@ -795,7 +1135,7 @@ function applyCellValue(
         return fail(`Unsupported value for a ${interRow.kind} entry.`);
       }
       if (baseToken && baseToken !== interRow.head_event_id) {
-        return conflictOutcome(run, opId, rowRef, baseToken, interRow.head_event_id);
+        return conflictOutcome(run, opId, rowRef, columnId, baseToken, interRow.head_event_id, interactionCurrentValue(interRow), interRow.updated_at);
       }
       const res = handleReviseInteraction(run.context, run.state, run.currentSeq, {
         interaction_id: rowId,
@@ -808,7 +1148,8 @@ function applyCellValue(
       run.events.push(...res.events);
       run.currentSeq += res.events.length;
       if (res.nextState) run.state = res.nextState;
-      trackAppliedForBinding(run, rowRef, rowId, columnId, binding, value);
+      const trackedValue = interRow.kind === 'quote' ? (payload as RecordValue) : value;
+      trackAppliedForBinding(run, rowRef, rowId, columnId, binding, trackedValue);
       return null;
     }
     if (value === null || (typeof value === 'string' && value.trim() === '')) {
@@ -851,7 +1192,10 @@ function applyCellValue(
           return applyCellValue(run, rowRef, columnId, legacyBinding, value, opId, baseToken);
         }
       }
-      const quote = toQuotePayload(value, 'USD');
+      const quote = toQuotePayload(
+        value,
+        existingQuoteCurrency(context.workspace_id, run.state, rowRef, rowId, columnId, binding),
+      );
       if (!quote.payload) return fail(quote.error ?? 'Invalid quote value.');
       const res = handleLogEvent(run.context, run.state, run.currentSeq, {
         entity_id: rowId,
@@ -863,7 +1207,7 @@ function applyCellValue(
       run.events.push(...res.events);
       run.currentSeq += res.events.length;
       if (res.nextState) run.state = res.nextState;
-      trackAppliedForBinding(run, rowRef, rowId, columnId, binding, value);
+      trackAppliedForBinding(run, rowRef, rowId, columnId, binding, quote.payload as RecordValue);
       return null;
     }
     return fail(`Unsupported interaction binding '${binding.property}'.`);
@@ -876,6 +1220,7 @@ function applyCellValue(
   const existingRow = run.state.recordsRows?.get(rowKey);
   if (!existingRow) return fail(`Row '${rowId}' not found.`, 'not_found');
   const def = run.state.fieldDefinitions?.get(`${context.workspace_id}:${columnId}`);
+  let normalizedValue = value;
   if (def) {
     if (def.value_type === 'number' && value !== null && typeof value !== 'number') {
       return fail(`Column '${columnId}' needs a number. Open the row form to correct '${String(value).slice(0, 80)}'.`);
@@ -883,8 +1228,13 @@ function applyCellValue(
     if (def.value_type === 'boolean' && value !== null && typeof value !== 'boolean') {
       return fail(`Column '${columnId}' needs true or false.`);
     }
-    if (def.value_type === 'currency' && value !== null && (typeof value !== 'object' || !('amount' in (value as object)))) {
-      return fail(`Column '${columnId}' needs a currency amount. Use the typed quote editor.`);
+    if (def.value_type === 'currency' && value !== null) {
+      const quote = toQuotePayload(
+        value,
+        existingQuoteCurrency(context.workspace_id, run.state, rowRef, rowId, columnId, binding),
+      );
+      if (!quote.payload) return fail(quote.error ?? `Column '${columnId}' needs a valid currency amount.`);
+      normalizedValue = quote.payload as RecordValue;
     }
     if (def.value_type === 'date' && value !== null && (typeof value !== 'object' || (!('local_date' in (value as object)) && !('instant' in (value as object))))) {
       return fail(`Column '${columnId}' needs a date.`);
@@ -893,12 +1243,12 @@ function applyCellValue(
   const valKey = `${context.workspace_id}:${rowId}:${columnId}`;
   const evt = createLedgerEvent(run.context, run.currentSeq++, {
     kind: 'record_cell_changed',
-    payload: { row_ref: rowRef, column_id: columnId, value, binding },
+    payload: { row_ref: rowRef, column_id: columnId, value: normalizedValue, binding },
   });
   run.events.push(evt);
   reduceRecords(run.state, evt);
   void valKey;
-  trackAppliedForBinding(run, rowRef, rowId, columnId, binding, value);
+  trackAppliedForBinding(run, rowRef, rowId, columnId, binding, normalizedValue);
   return null;
 }
 
@@ -950,7 +1300,8 @@ function applySourceRemoval(
     const interRow = run.state.interactions.get(rowId);
     if (!interRow) return fail(`Interaction '${rowId}' not found.`, 'not_found');
     if (baseToken && baseToken !== interRow.head_event_id) {
-      return conflictOutcome(run, opId, rowRef, baseToken, interRow.head_event_id);
+      const colId = interRow.kind === 'quote' ? 'value' : 'summary';
+      return conflictOutcome(run, opId, rowRef, colId, baseToken, interRow.head_event_id, interactionCurrentValue(interRow), interRow.updated_at);
     }
     const res = handleRemoveInteraction(run.context, run.state, run.currentSeq, {
       interaction_id: rowId,
@@ -999,7 +1350,8 @@ function applyItemEdit(
     const interRow = run.state.interactions.get(rowId);
     if (!interRow) return fail(`Interaction '${rowId}' not found.`, 'not_found');
     if (baseToken && baseToken !== interRow.head_event_id) {
-      return conflictOutcome(run, opId, rowRef, baseToken, interRow.head_event_id);
+      const colId = origin?.column_id ?? (interRow.kind === 'quote' ? 'value' : 'summary');
+      return conflictOutcome(run, opId, rowRef, colId, baseToken, interRow.head_event_id, interactionCurrentValue(interRow), interRow.updated_at);
     }
     const kind = typeof payload['kind'] === 'string' ? String(payload['kind']) : interRow.kind;
     if (kind !== interRow.kind) return fail(`Cannot change an entry from ${interRow.kind} to ${kind}.`);
@@ -1295,12 +1647,22 @@ export function handleRecordsBatch(
                 run.events.push(...qRes.events);
                 run.currentSeq += qRes.events.length;
                 if (qRes.nextState) run.state = qRes.nextState;
-                trackAppliedForBinding(run, { kind: 'entity', id: createdEntityId }, createdEntityId, 'value', { kind: 'interaction', property: 'latest_quote' }, String(v));
+                trackAppliedForBinding(run, { kind: 'entity', id: createdEntityId }, createdEntityId, 'value', { kind: 'interaction', property: 'latest_quote' }, quote.payload as RecordValue);
               } else {
+                const fieldName = k.replace(/^leads:/, '');
+                const def = run.state.fieldDefinitions?.get(`${context.workspace_id}:${fieldName}`);
+                let fieldWriteVal: unknown = typeof v === 'string' ? v : v;
+                if (def?.value_type === 'currency') {
+                  const quote = toQuotePayload(v as RecordValue, 'USD');
+                  if (!quote.payload) return fail(quote.error ?? 'Invalid currency amount.');
+                  fieldWriteVal = quote.payload;
+                } else if (def?.value_type !== 'number' && def?.value_type !== 'boolean' && typeof v !== 'string') {
+                  fieldWriteVal = String(v);
+                }
                 const fRes = handleSetField(run.context, run.state, run.currentSeq, {
                   entity_id: createdEntityId,
-                  field_name: k.replace(/^leads:/, ''),
-                  value: String(v),
+                  field_name: fieldName,
+                  value: fieldWriteVal,
                 });
                 const fPropagated = propagateSubResult(fRes.result);
                 if (fPropagated) return fPropagated;
@@ -1312,8 +1674,8 @@ export function handleRecordsBatch(
                   { kind: 'entity', id: createdEntityId },
                   createdEntityId,
                   k,
-                  { kind: 'entity_field', field_id: k.replace(/^leads:/, ''), field_name: k.replace(/^leads:/, '') },
-                  String(v),
+                  { kind: 'entity_field', field_id: fieldName, field_name: fieldName },
+                  fieldWriteVal as RecordValue,
                 );
               }
             }
@@ -1405,17 +1767,46 @@ export function handleRecordsBatch(
           if (existingRow && existingRow.status === 'active') {
             return fail(`Row '${op.row_ref.id}' already exists.`, 'collision');
           }
+          let normalizedInitialValues = op.initial_values;
+          if (op.initial_values) {
+            const nextInitial: Record<string, RecordValue> = {};
+            for (const [colId, val] of Object.entries(op.initial_values)) {
+              const def = run.state.fieldDefinitions?.get(`${context.workspace_id}:${colId}`);
+              if (def?.value_type === 'currency' && val !== null && val !== undefined) {
+                const quote = toQuotePayload(val, 'USD');
+                if (!quote.payload) return fail(quote.error ?? `Column '${colId}' needs a valid currency amount.`);
+                nextInitial[colId] = quote.payload as RecordValue;
+              } else {
+                nextInitial[colId] = val;
+              }
+            }
+            normalizedInitialValues = nextInitial;
+          }
           const evt = createLedgerEvent(run.context, run.currentSeq++, {
             kind: 'record_row_created',
             payload: {
               list_id: op.list_id,
               row_ref: op.row_ref,
-              initial_values: op.initial_values,
+              initial_values: normalizedInitialValues,
             },
           });
           run.events.push(evt);
           reduceRecords(run.state, evt);
           run.idAliases.set(op.row_ref.id, op.row_ref.id);
+          if (normalizedInitialValues) {
+            for (const [colId, val] of Object.entries(normalizedInitialValues)) {
+              if (val !== undefined) {
+                trackAppliedForBinding(
+                  run,
+                  { kind: 'custom', id: op.row_ref.id },
+                  op.row_ref.id,
+                  colId,
+                  { kind: 'custom_row_value', column_id: colId },
+                  val,
+                );
+              }
+            }
+          }
         }
         break;
       }

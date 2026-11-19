@@ -12,6 +12,8 @@ import { StatusPill } from '../StatusPill.js';
 import {
   SparklesIcon, TrashIcon, CalculatorIcon, SearchDocIcon
 } from '../icons.js';
+import { currencyFractionDigits, quoteMajorUnits } from '@otis/contracts';
+import { formatCellDisplay, parseMoneyInput } from './gridCore.js';
 
 export interface RecordRowEditorProps {
   workspaceId?: string;
@@ -29,6 +31,8 @@ export interface RecordRowEditorProps {
   dirtyCount?: number;
   onSave?: () => void;
   isSaving?: boolean;
+  /** Workspace members map (`userId -> displayName`) for assignee picker. */
+  members?: Record<string, string>;
 }
 
 export function RecordRowEditor({
@@ -47,24 +51,27 @@ export function RecordRowEditor({
   dirtyCount,
   onSave,
   isSaving,
+  members,
 }: RecordRowEditorProps) {
   const [showFile, setShowFile] = useState(false);
   if (!row) return null;
 
-  const primaryCol = columns[0] ?? { id: 'name', name: 'Name' };
+  const primaryCol = columns[0] ?? { id: 'name', name: 'Name', type: 'text' as const };
   const title = (dirtyCells[`${row.id}:${primaryCol.id}`]?.currentValue ?? row.cells[primaryCol.id]) || 'Untitled record';
 
-  const getEffectiveValue = (columnId: string): string => {
-    const dirtyKey = `${row.id}:${columnId}`;
+  const getEffectiveValue = (col: RecordColumn): string => {
+    const dirtyKey = `${row.id}:${col.id}`;
     if (dirtyCells[dirtyKey]) {
       return dirtyCells[dirtyKey].currentValue;
     }
-    return row.cells[columnId] ?? '';
+    return formatCellDisplay(col, row.cells[col.id] ?? '', row.record_cells?.[col.id]?.value);
   };
 
   const isDirty = (columnId: string): boolean => {
     return Boolean(dirtyCells[`${row.id}:${columnId}`]);
   };
+
+  const memberEntries = Object.entries(members ?? {});
 
   return (
     <Sheet open={open} onOpenChange={(isOpen) => { if (!isOpen) onClose(); }}>
@@ -82,9 +89,11 @@ export function RecordRowEditor({
         <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
           {row.source === 'entity' && workspaceId && userId && <section className="space-y-4"><Button variant="outline" onClick={() => setShowFile(v => !v)} aria-expanded={showFile}>{showFile ? 'Close client file' : 'View complete client file'}</Button>{showFile && <Suspense fallback={<p role="status">Opening client file…</p>}><EntityFilePane key={`${workspaceId}:${userId}:${row.id}`} workspaceId={workspaceId} userId={userId} entityId={row.id} onAsk={question => onAskOtisAboutRow?.(row, question)} onOpenChat={onOpenChat}/></Suspense>}</section>}
           {columns.map(col => {
-            const val = getEffectiveValue(col.id);
+            const val = getEffectiveValue(col);
             const dirty = isDirty(col.id);
             const provenance = row.provenance?.[col.id];
+            const isAssigneeCol = (col.id === 'assignee' || col.id === 'assignee_user_id') && memberEntries.length > 0 && onCellValue;
+            const currentSemantic = row.record_cells?.[col.id]?.value;
 
             return (
               <div key={col.id} className="flex flex-col gap-1">
@@ -119,12 +128,23 @@ export function RecordRowEditor({
                 ) : col.type === 'calculation' ? (
                   <div className="flex items-center gap-2 rounded-md border border-border bg-card p-2 text-sm">
                     <span className="text-subtle"><CalculatorIcon /></span>
-                    <span className="font-medium text-foreground">{val || '—'}</span>
+                    <span className="font-medium text-foreground tabular-nums">{val || '—'}</span>
                     <span className="text-xs text-subtle ml-auto">
                       {col.calculation?.description || col.calculation?.expression}
                     </span>
                   </div>
-                ) : col.id === 'notes' || col.id === 'access' ? (
+                ) : isAssigneeCol ? (
+                  <ChoiceSelect
+                    id={`field-${col.id}`}
+                    label={col.name}
+                    value={typeof currentSemantic === 'string' ? currentSemantic : ''}
+                    options={[
+                      { value: '', label: 'Unassigned' },
+                      ...memberEntries.map(([id, name]) => ({ value: id, label: name })),
+                    ]}
+                    onChange={nextId => onCellValue(row.id, col.id, nextId || null)}
+                  />
+                ) : col.id === 'notes' || col.id === 'access' || col.id === 'content' ? (
                   <Textarea
                     id={`field-${col.id}`}
                     value={val}
@@ -134,14 +154,17 @@ export function RecordRowEditor({
                   />
                 ) : col.type === 'date' && onCellValue ? (
                   <DateValueInput
+                    key={`${row.id}:${col.id}`}
                     id={`field-${col.id}`}
-                    current={row.record_cells?.[col.id]?.value ?? null}
+                    current={currentSemantic ?? null}
+                    isTaskDue={col.id === 'due' || col.binding?.kind === 'task_property'}
                     onCommit={next => onCellValue(row.id, col.id, next)}
                   />
-                ) : (col.type === 'currency' || col.id === 'value') && onCellValue ? (
+                ) : (col.type === 'currency' || col.id === 'value' || col.id === 'quote') && onCellValue ? (
                   <MoneyValueInput
+                    key={`${row.id}:${col.id}`}
                     id={`field-${col.id}`}
-                    current={row.record_cells?.[col.id]?.value ?? null}
+                    current={currentSemantic ?? val ?? null}
                     offerRole={col.id === 'value' || col.id === 'quote'}
                     onCommit={next => onCellValue(row.id, col.id, next)}
                   />
@@ -231,7 +254,12 @@ function toDateInputValue(current: RecordValue | null | undefined): string {
   return '';
 }
 
-function DateValueInput({ id, current, onCommit }: { id: string; current: RecordValue | null | undefined; onCommit: (next: RecordValue) => void }) {
+function DateValueInput({ id, current, isTaskDue, onCommit }: {
+  id: string;
+  current: RecordValue | null | undefined;
+  isTaskDue: boolean;
+  onCommit: (next: RecordValue) => void;
+}) {
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   return (
     <Input
@@ -241,9 +269,9 @@ function DateValueInput({ id, current, onCommit }: { id: string; current: Record
       onChange={e => {
         const picked = e.target.value;
         if (!/^\d{4}-\d{2}-\d{2}$/.test(picked)) return;
-        onCommit({ kind: 'date', local_date: picked, timezone });
+        onCommit(isTaskDue ? { kind: 'date', local_date: picked, timezone } : { local_date: picked });
       }}
-      className="text-sm"
+      className="text-sm tabular-nums"
     />
   );
 }
@@ -254,24 +282,44 @@ function MoneyValueInput({ id, current, offerRole, onCommit }: {
   offerRole: boolean;
   onCommit: (next: RecordValue) => void;
 }) {
+  const initialParsed = typeof current === 'string' ? parseMoneyInput(current) : null;
   const [amountText, setAmountText] = useState(() => {
     if (typeof current === 'object' && current !== null && 'amount' in current) {
-      return String(Number((current as { amount: number }).amount) / 100);
+      const code = 'currency' in current ? String((current as { currency: string }).currency) : 'USD';
+      return String(quoteMajorUnits(Number((current as { amount: number }).amount), code));
+    }
+    if (initialParsed) {
+      return String(quoteMajorUnits(initialParsed.amount, initialParsed.currency));
     }
     return typeof current === 'string' ? current.replace(/[^0-9.]/g, '') : '';
   });
   const [currency, setCurrency] = useState(() => {
     if (typeof current === 'object' && current !== null && 'currency' in current) {
-      return String((current as { currency: string }).currency);
+      return String((current as { currency: string }).currency).toUpperCase();
     }
+    if (initialParsed) return initialParsed.currency;
     return 'USD';
   });
   const [role, setRole] = useState(() => {
     if (typeof current === 'object' && current !== null && 'role' in current) {
       return (current as { role: string }).role === 'expected' ? 'expected' : 'offered';
     }
+    if (initialParsed) return initialParsed.role;
     return 'offered';
   });
+  const buildCommitPayload = (nextCurrency: string, nextRole: 'offered' | 'expected'): RecordValue | null => {
+    const major = Number(amountText);
+    if (!Number.isFinite(major) || major < 0 || amountText.trim() === '') return null;
+    const minor = Math.round(major * 10 ** currencyFractionDigits(nextCurrency));
+    return offerRole ? { amount: minor, currency: nextCurrency, role: nextRole } : { amount: minor, currency: nextCurrency };
+  };
+  const baseCurrencies = ['USD', 'EUR', 'GBP', 'RON', 'CHF'];
+  const normalizedCurrency = currency.trim().toUpperCase();
+  const currencyChoices = (
+    baseCurrencies.includes(normalizedCurrency) || !/^[A-Z]{3}$/.test(normalizedCurrency)
+      ? baseCurrencies
+      : [normalizedCurrency, ...baseCurrencies]
+  ).map(code => ({ value: code, label: code }));
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
@@ -283,25 +331,22 @@ function MoneyValueInput({ id, current, offerRole, onCommit }: {
           value={amountText}
           onChange={e => setAmountText(e.target.value)}
           onBlur={() => {
-            const major = Number(amountText);
-            if (!Number.isFinite(major) || major < 0) return;
-            onCommit({ amount: Math.round(major * 100), currency, role });
+            const payload = buildCommitPayload(currency, role);
+            if (payload) onCommit(payload);
           }}
           placeholder="0.00"
-          className="text-sm"
+          className="text-sm tabular-nums"
           aria-label="Amount"
         />
         <ChoiceSelect
           id={`${id}-currency`}
           label="Currency"
-          value={currency}
-          options={['USD', 'EUR', 'GBP', 'RON', 'CHF'].map(code => ({ value: code, label: code }))}
+          value={currencyChoices.some(c => c.value === normalizedCurrency) ? normalizedCurrency : 'USD'}
+          options={currencyChoices}
           onChange={next => {
             setCurrency(next);
-            const major = Number(amountText);
-            if (Number.isFinite(major) && major >= 0) {
-              onCommit({ amount: Math.round(major * 100), currency: next, role });
-            }
+            const payload = buildCommitPayload(next, role);
+            if (payload) onCommit(payload);
           }}
         />
       </div>
@@ -317,10 +362,8 @@ function MoneyValueInput({ id, current, offerRole, onCommit }: {
           onChange={next => {
             const picked = next === 'expected' ? 'expected' : 'offered';
             setRole(picked);
-            const major = Number(amountText);
-            if (Number.isFinite(major) && major >= 0) {
-              onCommit({ amount: Math.round(major * 100), currency, role: picked });
-            }
+            const payload = buildCommitPayload(currency, picked);
+            if (payload) onCommit(payload);
           }}
         />
       )}

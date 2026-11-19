@@ -284,6 +284,8 @@ export interface QueryToolArgs {
     include_removed?: boolean;
     from?: string;
     to?: string;
+    recorded_from?: string;
+    recorded_to?: string;
     entity_status?: LeadStatus;
     task_status?: TaskStatus;
     event_kind?: string;
@@ -1434,6 +1436,8 @@ export function validateQueryArgs(raw: unknown): ValidationResult<QueryToolArgs>
         'author_user_id',
         'from',
         'to',
+        'recorded_from',
+        'recorded_to',
         'include_removed',
         'entity_status',
         'task_status',
@@ -1491,6 +1495,8 @@ export function validateQueryArgs(raw: unknown): ValidationResult<QueryToolArgs>
         typeof fObj['include_removed'] === 'boolean' ? fObj['include_removed'] : undefined,
       from: typeof fObj['from'] === 'string' ? fObj['from'] : undefined,
       to: typeof fObj['to'] === 'string' ? fObj['to'] : undefined,
+      recorded_from: typeof fObj['recorded_from'] === 'string' ? fObj['recorded_from'] : undefined,
+      recorded_to: typeof fObj['recorded_to'] === 'string' ? fObj['recorded_to'] : undefined,
       entity_status: fObj['entity_status'] as LeadStatus | undefined,
       task_status: fObj['task_status'] as TaskStatus | undefined,
       event_kind: typeof fObj['event_kind'] === 'string' ? fObj['event_kind'].trim() : undefined,
@@ -1544,10 +1550,11 @@ export function validateQueryArgs(raw: unknown): ValidationResult<QueryToolArgs>
   } else if (
     obj['section'] !== undefined ||
     (obj['order'] !== undefined &&
-      !(obj['resource'] === 'tasks' && obj['order'] === 'overdue_first'))
+      !(obj['resource'] === 'tasks' && obj['order'] === 'overdue_first') &&
+      !(obj['resource'] === 'events' && ['recorded', 'occurred'].includes(String(obj['order']))))
   )
-    return fail('invalid_argument', 'Use section/order for files, or overdue_first for tasks.');
-  for (const key of ['from', 'to'] as const) {
+    return fail('invalid_argument', 'Use section/order for files, recorded/occurred for events, or overdue_first for tasks.');
+  for (const key of ['from', 'to', 'recorded_from', 'recorded_to'] as const) {
     if (filters?.[key] !== undefined) {
       const date = normalizeInteractionOccurredAt(filters[key]);
       if (!date) return fail('invalid_argument', `${key} requires a valid zoned timestamp.`);
@@ -1556,6 +1563,8 @@ export function validateQueryArgs(raw: unknown): ValidationResult<QueryToolArgs>
   }
   if (filters?.from && filters.to && filters.from >= filters.to)
     return fail('invalid_argument', 'Choose a nonempty time interval.');
+  if (filters?.recorded_from && filters.recorded_to && filters.recorded_from >= filters.recorded_to)
+    return fail('invalid_argument', 'Choose a nonempty recorded time interval.');
   if (['tasks', 'attachments', 'followups'].includes(String(obj['resource'])) && (limit ?? 25) > 50)
     return fail('invalid_argument', 'This resource has a 50-row page limit.');
   if (obj['resource'] === 'interactions') {
@@ -3229,6 +3238,8 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
             },
             from: { type: 'string', description: 'Inclusive zoned occurrence timestamp.' },
             to: { type: 'string', description: 'Exclusive zoned occurrence timestamp.' },
+            recorded_from: { type: 'string', description: 'Inclusive zoned recorded timestamp (events only, e.g. what changed since yesterday).' },
+            recorded_to: { type: 'string', description: 'Exclusive zoned recorded timestamp (events only).' },
             entity_status: { type: 'string' },
             task_status: { type: 'string' },
             event_kind: { type: 'string' },

@@ -26,5 +26,10 @@ export interface UnifiedSearchResponse {
     files: UnifiedSearchResultItem[];
     chats: UnifiedSearchResultItem[];
   };
+  /** Number of items returned across categories (not an exhaustive workspace total). */
   total_matches: number;
+  returned_count?: number;
+  count_kind?: 'returned';
+  partial?: boolean;
+  failed_categories?: Array<'entities' | 'notes_quotes' | 'tasks' | 'files' | 'chats'>;
 }

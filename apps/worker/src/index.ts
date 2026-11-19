@@ -3,7 +3,7 @@
  * Cloudflare Worker API & Durable Object router for Otis.
  */
 
-import type { HealthResponse } from '@otis/contracts';
+import type { HealthResponse, RecordsStreamChangeEvent } from '@otis/contracts';
 import { handleAuthSession, handleLogout } from './routes/auth.js';
 import { handleGetMe } from './routes/me.js';
 import {
@@ -21,7 +21,7 @@ import {
 } from './routes/chats.js';
 import { handleGetChatDetail, handleGetMessages } from './routes/chat.js';
 import { handleExportWorkspace } from './routes/exports.js';
-import { handleGetRecords, handleSaveRecords } from './routes/records.js';
+import { createRecordsStream, handleGetRecords, handleSaveRecords } from './routes/records.js';
 import { handleEntityFileAction, handleGetEntityFile } from './routes/entities.js';
 import { handleFollowUps } from './routes/followups.js';
 import { handleGetActivity } from './routes/activity.js';
@@ -63,6 +63,7 @@ import { requireWorkspaceScope } from './routes/scope.js';
 import { createActivityStream } from './chat/stream.js';
 import { processMemoryRefreshJobs } from './agent/memory.js';
 import { processScheduledDailyBriefs } from './brief/cron.js';
+import { notifyActorChatActivity } from './dispatchHint.js';
 import { processDueReminders } from './reminders/service.js';
 import { processReminderRules } from './reminders/rules.js';
 import { handleVoiceMediaRoute } from './media/routes.js';
@@ -101,6 +102,13 @@ import { handleRetryRun, handleStopRun, handleGetRun, handleListRuns } from './r
 import { extractPlatformKeys } from './providers/service.js';
 import { jsonError, jsonSuccess } from './middleware/errors.js';
 import { workerDebug } from './observability.js';
+import {
+  backfillRetrievalSources,
+  processRetrievalIndexing,
+  processRetrievalVectorCleanups,
+  type RetrievalFetchFn,
+  type RetrievalVectorIndex,
+} from './retrieval/index.js';
 
 export interface Env {
   AI?: MarkdownBinding;
@@ -160,6 +168,12 @@ export interface Env {
   BROWSER_RUN_API_KEY?: string;
   /** Synthetic PDF render transport for tests only */
   PDF_RENDER_TRANSPORT?: (html: string) => Promise<Uint8Array>;
+  /** Optional Cloudflare Vectorize index binding for R19 semantic retrieval */
+  RETRIEVAL_INDEX?: VectorizeIndex;
+  /** Test-only fake Vectorize index binding */
+  VECTORIZE_TEST_INDEX?: RetrievalVectorIndex;
+  /** Test-only embedding fetch transport */
+  EMBEDDING_TEST_FETCH?: RetrievalFetchFn;
 }
 
 /**
@@ -303,6 +317,13 @@ export async function createWorkerAgentHandler(env: Env): Promise<TurnHandler> {
     pdfQueue: env.DISPATCH_QUEUE,
     browser: env.BROWSER,
     telegramBotToken: env.TELEGRAM_BOT_TOKEN,
+    retrieval: {
+      CREDENTIALS_KEY: env.CREDENTIALS_KEY,
+      GEMINI_API_KEY: env.GEMINI_API_KEY,
+      RETRIEVAL_INDEX: env.RETRIEVAL_INDEX,
+      VECTORIZE_TEST_INDEX: env.VECTORIZE_TEST_INDEX,
+      EMBEDDING_TEST_FETCH: env.EMBEDDING_TEST_FETCH,
+    },
   });
 }
 
@@ -376,6 +397,21 @@ export class WorkspaceActor {
     }
     await deliverAndScheduleContinuation(this.env, workspaceId);
     await scheduleDispatchContinuation(this.env, workspaceId, dispatchResult.results, budget);
+    if (dispatchResult.processed > 0) {
+      const { liveChatBus } = await import('./chat/liveBus.js');
+      if (liveChatBus.recordsListenerCount(workspaceId) > 0) {
+        const revRow = await this.env.DB.prepare(
+          `SELECT business_revision FROM workspaces WHERE id = ?`,
+        ).bind(workspaceId).first<{ business_revision: number }>();
+        liveChatBus.publishRecordsChange(workspaceId, {
+          workspace_id: workspaceId,
+          revision: revRow?.business_revision ?? 0,
+          source: 'agent',
+          requires_refresh: true,
+          occurred_at: new Date().toISOString(),
+        });
+      }
+    }
     return dispatchResult;
   }
 
@@ -429,6 +465,24 @@ export class WorkspaceActor {
         workspaceId,
         chatId,
         afterCursor: Number.isSafeInteger(after) && after >= 0 ? after : 0,
+        sessionToken: token,
+        userId: scope.user.id,
+        requestId: request.headers.get('x-request-id') ?? 'actor',
+      });
+    }
+
+    const recordsStreamMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/records$/);
+    if (recordsStreamMatch && url.searchParams.get('stream') === 'sse') {
+      const workspaceId = recordsStreamMatch[1]!;
+      const token = extractSessionToken(request);
+      if (!token) {
+        return jsonError(401, 'unauthorized', 'Session token missing or expired.', 'actor');
+      }
+      const scope = await requireWorkspaceScope(request, this.env.DB, workspaceId, 'actor');
+      if (scope instanceof Response) return scope;
+
+      return createRecordsStream(this.env.DB, {
+        workspaceId,
         sessionToken: token,
         userId: scope.user.id,
         requestId: request.headers.get('x-request-id') ?? 'actor',
@@ -490,6 +544,31 @@ export class WorkspaceActor {
         const runId = (body as { run_id?: unknown }).run_id;
         const aborted = typeof runId === 'string' && runId.length > 0 ? abortInflightTurn(runId) : false;
         return jsonSuccess({ status: 'ok', aborted }, 200);
+      }
+      if (body.action === 'activity_notify') {
+        const chatId = (body as { chat_id?: unknown }).chat_id;
+        const { liveChatBus } = await import('./chat/liveBus.js');
+        if (typeof chatId === 'string' && chatId.length > 0) {
+          liveChatBus.requestCatchUp(workspaceId, chatId);
+        }
+        if (liveChatBus.recordsListenerCount(workspaceId) > 0) {
+          liveChatBus.publishRecordsChange(workspaceId, {
+            workspace_id: workspaceId,
+            revision: 0,
+            source: 'workspace_mutation',
+            requires_refresh: true,
+            occurred_at: new Date().toISOString(),
+          });
+        }
+        return jsonSuccess({ status: 'ok' }, 200);
+      }
+      if (body.action === 'records_notify') {
+        const event = (body as { event?: RecordsStreamChangeEvent }).event;
+        if (event && typeof event === 'object') {
+          const { liveChatBus } = await import('./chat/liveBus.js');
+          liveChatBus.publishRecordsChange(workspaceId, event);
+        }
+        return jsonSuccess({ status: 'ok' }, 200);
       }
     } catch (err) {
       return jsonError(500, 'actor_error', err instanceof Error ? err.message : String(err), 'actor');
@@ -592,7 +671,7 @@ export default {
           return await handleGetRecords(request, env, workspaceId, requestId);
         }
         if (request.method === 'POST' && workspaceId) {
-          return await handleSaveRecords(request, env, workspaceId, requestId);
+          return await handleSaveRecords(request, env, workspaceId, requestId, ctx);
         }
         return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
       }
@@ -827,7 +906,7 @@ export default {
         const workspaceId = retryMatch[1];
         const runId = retryMatch[2];
         if (request.method === 'POST' && workspaceId && runId) {
-          return await handleRetryRun(request, env, workspaceId, runId, requestId);
+          return await handleRetryRun(request, env, workspaceId, runId, requestId, ctx);
         }
         return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
       }
@@ -1016,7 +1095,10 @@ export default {
       // Keep quote discovery plus two deliveries within D1's 50-query
       // Free invocation bound, including first-chat provisioning/Telegram.
       await processReminderRules(env.DB, now, 1);
-      await processDueReminders(env.DB, now, { limit: 2 });
+      await processDueReminders(env.DB, now, {
+        limit: 2,
+        onActivityCommitted: (wsId, chId) => notifyActorChatActivity(env, wsId, chId),
+      });
       return;
     }
     await processDocumentExtractions(env).catch(() => console.error('Document extraction recovery failed.'));
@@ -1112,7 +1194,9 @@ export default {
     }
 
     try {
-      await processScheduledDailyBriefs(env.DB);
+      await processScheduledDailyBriefs(env.DB, undefined, {
+        onActivityCommitted: (wsId, chId) => notifyActorChatActivity(env, wsId, chId),
+      });
     } catch (err) {
       console.error('scheduled daily brief sweep failed:', err);
     }
@@ -1129,6 +1213,14 @@ export default {
       ]);
     } catch {
       // Best-effort legacy cleanup
+    }
+
+    try {
+      await backfillRetrievalSources(env.DB, { limitPerKind: 4 });
+      await processRetrievalIndexing(env, { sourceLimit: 8 });
+      await processRetrievalVectorCleanups(env);
+    } catch (err) {
+      console.error('scheduled retrieval indexing failed:', err);
     }
 
     // Retention: accepted audio expires after 14 days; abandoned quarantine
@@ -1163,6 +1255,8 @@ export default {
     const telegramSeen = new Set<string>();
     const memoryJobs: Array<{ workspaceId: string; jobId?: string }> = [];
     const memorySeen = new Set<string>();
+    const retrievalWorkspaces: string[] = [];
+    const retrievalSeen = new Set<string>();
     const workspaceQueue: string[] = [];
     const workspaceSeen = new Set<string>();
 
@@ -1205,6 +1299,14 @@ export default {
         continue;
       }
 
+      if (kind === 'retrieval_index') {
+        if (!retrievalSeen.has(workspaceId)) {
+          retrievalSeen.add(workspaceId);
+          retrievalWorkspaces.push(workspaceId);
+        }
+        continue;
+      }
+
       if (!workspaceSeen.has(workspaceId)) {
         workspaceSeen.add(workspaceId);
         workspaceQueue.push(workspaceId);
@@ -1222,6 +1324,14 @@ export default {
           : { workspaceId: job.workspaceId });
       } catch (err) {
         console.error(`queue memory refresh failed for workspace '${job.workspaceId}':`, err);
+      }
+    }
+
+    for (const retrievalWs of retrievalWorkspaces) {
+      try {
+        await processRetrievalIndexing(env, { workspaceId: retrievalWs, sourceLimit: 8 });
+      } catch (err) {
+        console.error(`queue retrieval indexing failed for workspace '${retrievalWs}':`, err);
       }
     }
 

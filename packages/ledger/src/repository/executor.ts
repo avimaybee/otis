@@ -40,7 +40,11 @@ import { handleResolveConflict } from '../commands/resolveConflict.js';
 import { handleRememberContext, handleForgetMemory } from '../commands/memory.js';
 import { handleMarkMessageSent } from '../commands/markMessageSent.js';
 import { handleRecordsBatch } from '../commands/recordsBatch.js';
-import { recordsDetailStatements } from './records.js';
+import {
+  recordsDetailStatements,
+  dirtyRetrievalSourcesStatements,
+  type RetrievalDirtyEntry,
+} from './records.js';
 import { batchedUpserts } from './records.js';
 
 /**
@@ -1363,9 +1367,17 @@ export async function executeLedgerCommand<TArgs>(
       result.clarification.pending_operation = pendingOperation;
     }
 
-    // Step 0: Guard. Question-only commits charge no business effects
-    // (no revision, no quota increment), so they never consume capacity.
+    // Step 0: Guard + caller extra statements. Question-only commits charge
+    // no business effects (no revision, no quota increment), so they never
+    // consume capacity, while respecting extrasBeforeGuard (e.g. messages_in
+    // inserted before source validation) and cleaning up the ephemeral guard row.
+    if (options?.extrasBeforeGuard && extraStatements?.length) {
+      clarStatements.push(...extraStatements);
+    }
     clarStatements.push(createGuardStatement(db, guardId, resolvedContext, 0));
+    if (!options?.extrasBeforeGuard && extraStatements?.length) {
+      clarStatements.push(...extraStatements);
+    }
 
     // Step 1: Action Receipt for clarification (stores pending_operation in result_json)
     clarStatements.push(
@@ -1418,6 +1430,8 @@ export async function executeLedgerCommand<TArgs>(
         }),
       );
     }
+
+    clarStatements.push(db.prepare('DELETE FROM ledger_guards WHERE id = ?').bind(guardId));
 
     try {
       await db.batch(clarStatements);
@@ -2075,6 +2089,146 @@ export async function executeLedgerCommand<TArgs>(
           );
         }
       }
+    }
+  }
+
+  // Step 6b: Mark mutated or tombstoned canonical sources dirty in retrieval_sources inside this transaction
+  {
+    const dirtyRetrieval = new Map<string, RetrievalDirtyEntry>();
+    const markRetrieval = (
+      sourceKind: RetrievalDirtyEntry['sourceKind'],
+      sourceId: string,
+      deleted: boolean,
+      opts?: { entityId?: string | null; ownerUserId?: string | null; sourceUpdatedAt?: string },
+    ) => {
+      if (!sourceId) return;
+      dirtyRetrieval.set(`${sourceKind}:${sourceId}`, {
+        workspaceId: context.workspace_id,
+        sourceKind,
+        sourceId,
+        deleted,
+        ...opts,
+      });
+    };
+
+    for (const entityId of entityDiff.deleted) {
+      markRetrieval('entity', entityId, true);
+    }
+    for (const entityId of [...entityDiff.created, ...entityDiff.changed]) {
+      const ent = nextState.entities.get(entityId);
+      markRetrieval('entity', entityId, false, {
+        entityId,
+        sourceUpdatedAt: ent?.updated_at ?? now,
+      });
+    }
+    for (const key of [...aliasDiff.deleted, ...aliasDiff.created, ...aliasDiff.changed]) {
+      const row = nextState.aliases.get(key) ?? currentState.aliases.get(key);
+      if (row && nextState.entities.has(row.entity_id)) {
+        markRetrieval('entity', row.entity_id, false, { entityId: row.entity_id, sourceUpdatedAt: now });
+      }
+    }
+    for (const key of [...fieldDiff.deleted, ...fieldDiff.created, ...fieldDiff.changed]) {
+      const row = nextState.fields.get(key) ?? currentState.fields.get(key);
+      if (row && nextState.entities.has(row.entity_id)) {
+        markRetrieval('entity', row.entity_id, false, { entityId: row.entity_id, sourceUpdatedAt: now });
+      }
+    }
+    for (const [id, c] of nextState.contacts ?? []) {
+      const prior = beforeBusiness.contacts?.get(id);
+      if ((!prior || JSON.stringify(prior) !== JSON.stringify(c)) && nextState.entities.has(c.entity_id)) {
+        markRetrieval('entity', c.entity_id, false, { entityId: c.entity_id, sourceUpdatedAt: now });
+      }
+    }
+    for (const [id, c] of beforeBusiness.contacts ?? []) {
+      if (!nextState.contacts?.has(id) && nextState.entities.has(c.entity_id)) {
+        markRetrieval('entity', c.entity_id, false, { entityId: c.entity_id, sourceUpdatedAt: now });
+      }
+    }
+    for (const [srcId, redir] of nextState.redirects ?? []) {
+      const prior = beforeBusiness.redirects?.get(srcId);
+      if (!prior || prior.target_entity_id !== redir.target_entity_id) {
+        markRetrieval('entity', redir.source_entity_id, true, { sourceUpdatedAt: now });
+        if (nextState.entities.has(redir.target_entity_id)) {
+          markRetrieval('entity', redir.target_entity_id, false, {
+            entityId: redir.target_entity_id,
+            sourceUpdatedAt: now,
+          });
+        }
+      }
+    }
+    for (const [srcId, redir] of beforeBusiness.redirects ?? []) {
+      if (!nextState.redirects?.has(srcId)) {
+        if (nextState.entities.has(redir.source_entity_id)) {
+          markRetrieval('entity', redir.source_entity_id, false, {
+            entityId: redir.source_entity_id,
+            sourceUpdatedAt: now,
+          });
+        }
+        if (nextState.entities.has(redir.target_entity_id)) {
+          markRetrieval('entity', redir.target_entity_id, false, {
+            entityId: redir.target_entity_id,
+            sourceUpdatedAt: now,
+          });
+        }
+      }
+    }
+    for (const interId of interactionDiff.deleted) {
+      markRetrieval('interaction', interId, true);
+    }
+    for (const interId of [...interactionDiff.created, ...interactionDiff.changed]) {
+      const inter = nextState.interactions.get(interId);
+      if (inter) {
+        markRetrieval('interaction', interId, inter.state !== 'active', {
+          entityId: inter.entity_id,
+          sourceUpdatedAt: inter.updated_at,
+        });
+      }
+    }
+    for (const taskId of taskDiff.deleted) {
+      markRetrieval('task', taskId, true);
+    }
+    for (const taskId of [...taskDiff.created, ...taskDiff.changed]) {
+      const task = nextState.tasks.get(taskId);
+      if (task) {
+        markRetrieval('task', taskId, task.status === 'cancelled', {
+          entityId: task.entity_id,
+          sourceUpdatedAt: task.updated_at,
+        });
+      }
+    }
+    for (const memId of memoryDiff.deleted) {
+      markRetrieval('memory', memId, true);
+    }
+    for (const memId of [...memoryDiff.created, ...memoryDiff.changed]) {
+      const mem = nextState.memoryEntries.get(memId);
+      if (mem) {
+        markRetrieval('memory', memId, mem.status !== 'active', {
+          entityId: mem.subject_id || null,
+          ownerUserId: mem.scope === 'member_in_workspace' ? mem.subject_id || null : mem.author_user_id || null,
+          sourceUpdatedAt: mem.observed_at,
+        });
+      }
+    }
+    for (const supKey of suppressionDiff.created) {
+      const sup = nextState.memorySuppressions.get(supKey);
+      if (!sup) continue;
+      markRetrieval('memory', sup.target_memory_id, true);
+      if (sup.source_message_id) {
+        statements.push(
+          db
+            .prepare(
+              `UPDATE retrieval_sources
+               SET dirty = 1, deleted = 1, source_revision = source_revision + 1, updated_at = ?
+               WHERE workspace_id = ? AND source_kind = 'message'
+                 AND source_id IN (SELECT id FROM chat_messages WHERE workspace_id = ? AND inbound_message_id = ?)`,
+            )
+            .bind(now, context.workspace_id, context.workspace_id, sup.source_message_id),
+        );
+      }
+    }
+
+    if (dirtyRetrieval.size > 0) {
+      statements.push(...dirtyRetrievalSourcesStatements(db, [...dirtyRetrieval.values()], now));
     }
   }
 

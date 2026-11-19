@@ -127,3 +127,26 @@ export function publishTelegramDeliveryHint(
     workspaceId: workspaceId ?? '',
   });
 }
+
+/**
+ * Best-effort live SSE catch-up nudge when an outside-actor worker (Queue render,
+ * cron brief/reminder, or HTTP undo) commits durable run_activity rows.
+ */
+export async function notifyActorChatActivity(
+  env: { WORKSPACE_ACTOR?: DurableObjectNamespace },
+  workspaceId: string,
+  chatId: string,
+): Promise<void> {
+  if (!env.WORKSPACE_ACTOR || !workspaceId || !chatId) return;
+  try {
+    const stub = env.WORKSPACE_ACTOR.get(env.WORKSPACE_ACTOR.idFromName(workspaceId));
+    const res = await stub.fetch(new Request('http://actor/activity-notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'activity_notify', workspace_id: workspaceId, chat_id: chatId }),
+    }));
+    await res.text().catch(() => undefined);
+  } catch {
+    // Best-effort only: the 60s SSE backstop and reconnect catch-up remain authoritative.
+  }
+}

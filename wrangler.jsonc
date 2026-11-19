@@ -24,6 +24,12 @@
       "migrations_dir": "migrations"
     }
   ],
+  "vectorize": [
+    {
+      "binding": "RETRIEVAL_INDEX",
+      "index_name": "otis-retrieval"
+    }
+  ],
   "r2_buckets": [
     {
       "binding": "STORAGE",

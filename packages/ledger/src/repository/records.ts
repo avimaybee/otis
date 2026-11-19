@@ -148,6 +148,56 @@ export async function hydrateRecordsDetails(
  * Semantics equal sequential single-row upserts: same transaction, same
  * row order, independent per-row conflict resolution.
  */
+export interface RetrievalDirtyEntry {
+  workspaceId: string;
+  sourceKind: 'memory' | 'message' | 'interaction' | 'entity' | 'task' | 'record';
+  sourceId: string;
+  deleted: boolean;
+  entityId?: string | null;
+  ownerUserId?: string | null;
+  sourceUpdatedAt?: string;
+}
+
+export function dirtyRetrievalSourcesStatements(
+  db: D1Database,
+  entries: RetrievalDirtyEntry[],
+  nowIso: string = new Date().toISOString(),
+): D1PreparedStatement[] {
+  if (entries.length === 0) return [];
+  const rows = entries.map((entry) => [
+    entry.workspaceId,
+    entry.sourceKind,
+    entry.sourceId,
+    entry.ownerUserId ?? null,
+    entry.entityId ?? null,
+    entry.deleted ? 1 : 0,
+    entry.sourceUpdatedAt ?? nowIso,
+    nowIso,
+    nowIso,
+  ]);
+  return batchedUpserts(
+    db,
+    `INSERT INTO retrieval_sources (
+       workspace_id, source_kind, source_id, owner_user_id, entity_id,
+       dirty, deleted, source_revision, indexed_revision, attempts,
+       source_updated_at, created_at, updated_at
+     ) VALUES`,
+    `(?, ?, ?, ?, ?, 1, ?, 1, 0, 0, ?, ?, ?)`,
+    `ON CONFLICT(workspace_id, source_kind, source_id) DO UPDATE SET
+       owner_user_id = COALESCE(excluded.owner_user_id, retrieval_sources.owner_user_id),
+       entity_id = COALESCE(excluded.entity_id, retrieval_sources.entity_id),
+       dirty = 1,
+       deleted = excluded.deleted,
+       source_revision = retrieval_sources.source_revision + 1,
+       source_updated_at = excluded.source_updated_at,
+       attempts = 0,
+       next_attempt_at = NULL,
+       last_error = NULL,
+       updated_at = excluded.updated_at`,
+    rows,
+  );
+}
+
 export function batchedUpserts(
   db: D1Database,
   insertInto: string,
@@ -422,6 +472,76 @@ export function recordsDetailStatements(
          updated_at = excluded.updated_at`,
       rows,
     ));
+  }
+
+  // 7. Dirty retrieval index for mutated/deleted record rows inside this transaction
+  {
+    const dirtyRecords = new Map<string, RetrievalDirtyEntry>();
+    for (const [key, row] of priorRows) {
+      if (!nextRows.has(key)) {
+        dirtyRecords.set(key, {
+          workspaceId: row.workspace_id,
+          sourceKind: 'record',
+          sourceId: row.id,
+          deleted: true,
+        });
+      }
+    }
+    for (const [key, row] of nextRows) {
+      const prior = priorRows.get(key);
+      if (!prior || JSON.stringify(prior) !== JSON.stringify(row)) {
+        dirtyRecords.set(key, {
+          workspaceId: row.workspace_id,
+          sourceKind: 'record',
+          sourceId: row.id,
+          deleted: row.status !== 'active',
+          sourceUpdatedAt: row.updated_at,
+        });
+      }
+    }
+    const markValueRow = (workspaceId: string, rowId: string) => {
+      const rowKey = `${workspaceId}:${rowId}`;
+      const row = nextRows.get(rowKey);
+      if (row && !dirtyRecords.has(rowKey)) {
+        dirtyRecords.set(rowKey, {
+          workspaceId,
+          sourceKind: 'record',
+          sourceId: rowId,
+          deleted: row.status !== 'active',
+          sourceUpdatedAt: row.updated_at,
+        });
+      }
+    };
+    for (const [key, val] of priorValues) {
+      if (!nextValues.has(key)) {
+        markValueRow(val.workspace_id, val.row_id);
+      }
+    }
+    for (const [key, val] of nextValues) {
+      const prior = priorValues.get(key);
+      if (!prior || JSON.stringify(prior) !== JSON.stringify(val)) {
+        markValueRow(val.workspace_id, val.row_id);
+      }
+    }
+    if (dirtyRecords.size > 0) {
+      statements.push(...dirtyRetrievalSourcesStatements(db, [...dirtyRecords.values()]));
+    }
+    for (const [key, list] of nextLists) {
+      const prior = priorLists.get(key);
+      if (prior && (prior.status !== list.status || prior.name !== list.name)) {
+        const ts = list.updated_at || new Date().toISOString();
+        statements.push(
+          db
+            .prepare(
+              `UPDATE retrieval_sources
+               SET dirty = 1, deleted = ?, source_revision = source_revision + 1, updated_at = ?
+               WHERE workspace_id = ? AND source_kind = 'record'
+                 AND source_id IN (SELECT id FROM records_rows WHERE workspace_id = ? AND list_id = ?)`,
+            )
+            .bind(list.status === 'active' ? 0 : 1, ts, list.workspace_id, list.workspace_id, list.id),
+        );
+      }
+    }
   }
 
   return statements;

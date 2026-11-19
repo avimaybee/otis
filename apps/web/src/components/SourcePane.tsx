@@ -8,7 +8,7 @@ import { Badge } from './ui/badge.js';
 import { Alert, AlertDescription } from './ui/alert.js';
 import { formatDayLabel } from '../i18n/format.js';
 
-export function SourcePane({ workspaceId, memoryId, onClose, onAccessLost, onOpenChat }: { workspaceId: string; memoryId: string; onClose: () => void; onAccessLost: () => void; onOpenChat: (chatId: string) => void }) {
+export function SourcePane({ workspaceId, memoryId, onClose, onAccessLost, onOpenChat }: { workspaceId: string; memoryId: string; onClose: () => void; onAccessLost: () => void; onOpenChat: (chatId: string, messageId?: string | null) => void }) {
   const [detail, setDetail] = useState<MemorySourceResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorType, setErrorType] = useState<'missing' | 'network' | null>(null);
@@ -50,7 +50,7 @@ export function SourcePane({ workspaceId, memoryId, onClose, onAccessLost, onOpe
           <>
             <div className="otis-detail__section"><div className="mb-2"><Badge variant="outline">Saved context · {detail.memory.provenance === 'inferred' ? 'Inferred, not stated directly' : 'Stated directly'}</Badge></div><p className="otis-turn__body text-base text-foreground">{detail.memory.content}</p></div>
             <div className="otis-detail__section"><span className="otis-detail__label text-xs">{detail.source?.author_name ?? 'Workspace'} · {formatDayLabel(detail.source?.created_at ?? detail.memory.observed_at)}</span><blockquote className="otis-detail__value text-sm">{detail.source?.text ?? 'The original input is no longer available. This is the retained context record.'}</blockquote></div>
-            {detail.source?.chat_id && <Button variant="outline" size="sm" type="button" className="otis-button self-start mt-2" onClick={() => onOpenChat(detail.source!.chat_id!)}>Open source conversation</Button>}
+            {detail.source?.chat_id && <Button variant="outline" size="sm" type="button" className="otis-button self-start mt-2" onClick={() => onOpenChat(detail.source!.chat_id!, detail.source?.message_id)}>Open source conversation</Button>}
           </>
         )}
       </div>

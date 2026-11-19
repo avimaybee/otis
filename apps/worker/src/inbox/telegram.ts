@@ -10,6 +10,7 @@ import {
 } from '@otis/channels';
 import { parseCommandText } from '@otis/commands';
 import { sha256 } from '@otis/identity';
+import { dirtyRetrievalSourceStatement } from '../retrieval/index.js';
 import { resumeRun } from '../actor/dispatch.js';
 import { createChat, generateChatTitle, resolveThinkingSnapshot, updateChatTitle } from './repository.js';
 import { buildTelegramDeliveryInserts, sendTelegramReaction, sendTelegramText, type TelegramSendFetch } from './telegramDelivery.js';
@@ -273,6 +274,7 @@ async function acceptTelegramReply(
   // waiting run's ID + activity, atomically. The envelope keeps the target
   // clarification ID so a crash before resume is repaired on redelivery.
   const minId = `min_${crypto.randomUUID()}`;
+  const clarifyChatMsgId = `msg_${crypto.randomUUID()}`;
   const runId = String(clar!['run_id']);
   const envelope = JSON.stringify({
     update: JSON.parse(input.persistedPayload),
@@ -308,9 +310,21 @@ async function acceptTelegramReply(
            SELECT ?, ?, ?, ?, 'member', 'telegram', ?, NULL, ?, NULL, ?, COALESCE(MAX(sequence), 0) + 1, ?, ? FROM chat_messages WHERE chat_id = ?`,
         )
         .bind(
-          `msg_${crypto.randomUUID()}`, input.workspaceId, input.chatId, input.userId, minId,
+          clarifyChatMsgId, input.workspaceId, input.chatId, input.userId, minId,
           input.text, runId, input.now, input.now, input.chatId,
         ),
+      ...(input.text.trim().length > 0 && !input.text.trim().startsWith('/')
+        ? [
+            dirtyRetrievalSourceStatement(db, {
+              workspaceId: input.workspaceId,
+              sourceKind: 'message',
+              sourceId: clarifyChatMsgId,
+              ownerUserId: input.userId,
+              chatId: input.chatId,
+              sourceUpdatedAt: input.now,
+            }),
+          ]
+        : []),
       db
         .prepare(`UPDATE chats SET activity_cursor = activity_cursor + 1, last_activity_at = ?, updated_at = ? WHERE id = ?`)
         .bind(input.now, input.now, input.chatId),
@@ -521,6 +535,18 @@ async function acceptTelegramTextMessage(
         input.now,
         input.now,
       ),
+    ...(input.text.trim().length > 0 && !input.text.trim().startsWith('/')
+      ? [
+          dirtyRetrievalSourceStatement(db, {
+            workspaceId: input.workspaceId,
+            sourceKind: 'message',
+            sourceId: chatMessageId,
+            ownerUserId: input.userId,
+            chatId: input.chatId,
+            sourceUpdatedAt: input.now,
+          }),
+        ]
+      : []),
   ]);
   return { messageInId, chatMessageId, runId };
 }

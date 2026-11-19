@@ -32,7 +32,12 @@ Before a remote command, verify the selected Cloudflare account/environment and 
 
 Read-only checks can include `wrangler d1 migrations list otis-db --remote`, deployment/version metadata and secret names/statuses. Never print secret values or business transcripts. Inspect actual pending migrations; don't demand “only 0009” from an old report. Account-specific commands still require the correct selected target.
 
-Applying migrations, deployment, pushes that trigger auto-deploy, destructive operations and external messages follow the user's authorization. Prepare/test the concrete candidate first. Inspect the forward [migration sequence](../migrations); do not edit an applied migration or assume a rollback bundle is compatible with a newer schema.
+Applying migrations, deployment, pushes that trigger auto-deploy, destructive operations and external messages follow the user's authorization. Prepare/test the concrete candidate first. Inspect the forward [migration sequence](../migrations); do not edit an applied migration or assume a rollback bundle is compatible with a newer schema. Any candidate including R19 requires applying migrations through `0035_retrieval.sql` to `otis-db` before deploying the Worker.
+
+Optional semantic Vectorize binding (`RETRIEVAL_INDEX`): `Env.RETRIEVAL_INDEX` is optional and falls back safely to D1 `retrieval_extra_fts` (`fts-only:v1`) when absent. To enable hybrid vector retrieval in production, create the 768-dimension cosine index and workspace metadata filter first (only when authorized):
+- `pnpm exec wrangler vectorize create otis-retrieval --dimensions=768 --metric=cosine`
+- `pnpm exec wrangler vectorize create-metadata-index otis-retrieval --property-name=workspace_id --type=string`
+- Bind `[[vectorize]]` (`binding = "RETRIEVAL_INDEX"`, `index_name = "otis-retrieval"`) in [wrangler.jsonc](../wrangler.jsonc) before deploying.
 
 After an authorized deployment, confirm the exact release/bindings/schema and test signed-out access plus synthetic capture → actual reply → later retrieval. Include question/Undo/reconnect/media/chosen-brief paths and current membership loss. A dry run is not this acceptance.
 

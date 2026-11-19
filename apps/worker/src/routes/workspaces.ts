@@ -16,6 +16,7 @@ import {
 import type { Env } from '../index.js';
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
 import { collectErasureR2Inventory, erasurePrefixes, runErasureR2Cleanup, storeErasureCleanup } from './erasureCleanup.js';
+import { processRetrievalVectorCleanups } from '../retrieval/index.js';
 import { readJsonBody, requireWorkspaceScope } from './scope.js';
 
 export async function handleGetWorkspace(
@@ -200,6 +201,7 @@ export async function handleDeleteWorkspace(
       } else {
         r2Cleanup = { deleted: 0, failed_total: 0, failed_sample: [], pending: true };
       }
+      await processRetrievalVectorCleanups(env).catch(() => undefined);
       return jsonSuccess({ ...result, r2_cleanup: r2Cleanup }, 200, { 'x-request-id': requestId });
     } catch (postErr) {
       // D1 committed; only byte cleanup or its bookkeeping failed. The

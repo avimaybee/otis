@@ -1,9 +1,16 @@
-import type { RecordColumn, RecordEdit, RecordRef } from './types.js';
+import {
+  currencyFractionDigits,
+  parseQuoteAmount,
+  quoteMajorUnits,
+  type RecordColumn,
+  type RecordEdit,
+  type RecordRef,
+  type RecordValue,
+} from '@otis/contracts';
 
 /**
- * Glide-free grid coordination logic (R16 Slice D). The canvas grid and the
- * screen share these pure helpers without pulling the Glide bundle into the
- * main chunk: only the lazy grid component imports the grid package.
+ * Glide-free grid coordination logic (R16 Slice D). Pure spreadsheet helpers
+ * shared across the React DOM sheet, row editor, fallback table, and screen.
  */
 
 export interface GridCellEdit {
@@ -12,18 +19,39 @@ export interface GridCellEdit {
   text: string;
 }
 
-export function canUseCanvasGrid(): boolean {
-  try {
-    if (typeof document === 'undefined') return false;
-    const canvas = document.createElement('canvas');
-    const context = canvas.getContext('2d');
-    return context !== null;
-  } catch {
-    return false;
-  }
+export type InlineEditorKind =
+  | 'text'
+  | 'number'
+  | 'boolean'
+  | 'status'
+  | 'currency'
+  | 'date'
+  | 'longtext'
+  | 'assignee'
+  | 'readonly';
+
+export interface CellCoord {
+  row: number;
+  col: number;
 }
 
-/** Columns whose values need the typed row form; grid edits would corrupt them. */
+export interface CellRange {
+  startRow: number;
+  endRow: number;
+  startCol: number;
+  endCol: number;
+}
+
+export interface SelectionStats {
+  selectedCells: number;
+  numericCount: number;
+  sum: number;
+  avg: number;
+  currency: string | null;
+  mixedCurrency: boolean;
+}
+
+/** Columns whose values need the typed row form; paste/fill must not coerce plain text into them. */
 export function needsRowForm(column: Pick<RecordColumn, 'id' | 'type'>): boolean {
   if (column.type === 'calculation') return true;
   if (column.type === 'currency') return true;
@@ -31,6 +59,405 @@ export function needsRowForm(column: Pick<RecordColumn, 'id' | 'type'>): boolean
   if (column.id === 'due') return true;
   if (column.id === 'next_action' || column.id === 'kind' || column.id === 'entity') return true;
   return false;
+}
+
+export function isReadOnlyColumn(
+  column: Pick<RecordColumn, 'id' | 'type' | 'capabilities'>,
+): boolean {
+  if (column.type === 'calculation') return true;
+  if (column.capabilities?.editable === false) return true;
+  if (column.id === 'next_action' || column.id === 'kind' || column.id === 'entity') return true;
+  return false;
+}
+
+export function getInlineEditorKind(
+  column: Pick<RecordColumn, 'id' | 'type' | 'capabilities'>,
+): InlineEditorKind {
+  if (isReadOnlyColumn(column)) return 'readonly';
+  if (column.type === 'status' || column.type === 'choice') return 'status';
+  if (column.type === 'currency' || column.id === 'value' || column.id === 'quote') return 'currency';
+  if (column.type === 'date' || column.id === 'due') return 'date';
+  if (column.id === 'assignee' || column.id === 'assignee_user_id') return 'assignee';
+  if (
+    column.id === 'notes' ||
+    column.id === 'access' ||
+    column.id === 'content' ||
+    column.id === 'summary'
+  ) {
+    return 'longtext';
+  }
+  if (column.type === 'number') return 'number';
+  if (column.type === 'boolean') return 'boolean';
+  return 'text';
+}
+
+export function hasInlineEditor(
+  column: Pick<RecordColumn, 'id' | 'type' | 'capabilities'>,
+): boolean {
+  return getInlineEditorKind(column) !== 'readonly';
+}
+
+const CURRENCY_SYMBOL_MAP: Record<string, string> = {
+  '€': 'EUR',
+  '$': 'USD',
+  '£': 'GBP',
+  '¥': 'JPY',
+};
+
+const KNOWN_CURRENCIES = new Set([
+  'USD', 'EUR', 'GBP', 'RON', 'CHF', 'JPY', 'CAD', 'AUD', 'HUF', 'PLN', 'CZK', 'SEK', 'NOK', 'DKK',
+  'BGN', 'RSD', 'TRY', 'INR', 'BRL', 'MXN', 'CNY', 'HKD', 'SGD', 'NZD', 'ZAR', 'AED', 'SAR',
+  'BIF', 'CLP', 'DJF', 'GNF', 'KMF', 'KRW', 'MGA', 'PYG', 'RWF', 'UGX', 'UYI', 'VND', 'VUV',
+  'XAF', 'XOF', 'XPF', 'BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND', 'CLF', 'UYW',
+]);
+
+function normalizeDecimalToken(rawNum: string): string | null {
+  const token = rawNum.trim();
+  if (!token || !/\d/.test(token)) return null;
+  if (token.startsWith('-') || /[^0-9.,]/.test(token)) return null;
+
+  const hasDot = token.includes('.');
+  const hasComma = token.includes(',');
+  if (hasDot && hasComma) {
+    const lastDot = token.lastIndexOf('.');
+    const lastComma = token.lastIndexOf(',');
+    if (lastDot > lastComma) {
+      const cleaned = token.replace(/,/g, '');
+      return /^\d+(\.\d+)?$/.test(cleaned) ? cleaned : null;
+    }
+    const cleaned = token.replace(/\./g, '').replace(',', '.');
+    return /^\d+(\.\d+)?$/.test(cleaned) ? cleaned : null;
+  }
+  if (hasComma) {
+    if (/^\d{1,3}(,\d{3})+$/.test(token)) {
+      return token.replace(/,/g, '');
+    }
+    if (/^\d+,\d{1,4}$/.test(token)) {
+      return token.replace(',', '.');
+    }
+    return null;
+  }
+  if (hasDot) {
+    if (/^\d{1,3}(\.\d{3}){2,}$/.test(token)) {
+      return token.replace(/\./g, '');
+    }
+    return /^\d+(\.\d+)?$/.test(token) ? token : null;
+  }
+  return /^\d+$/.test(token) ? token : null;
+}
+
+/**
+ * Parse inline money input like "1500 EUR", "€3,500", "EUR 1,500.00", "3500"
+ * into minor-unit currency payload, rejecting non-numeric text like "abc".
+ */
+export function parseMoneyInput(
+  raw: string,
+  fallbackCurrency = 'USD',
+  fallbackRole: 'offered' | 'expected' = 'offered',
+): { amount: number; currency: string; role: 'offered' | 'expected' } | null {
+  let text = raw.trim();
+  if (!text) return null;
+
+  let role: 'offered' | 'expected' = fallbackRole;
+  const roleMatch = /\(\s*(offered|expected)\s*\)\s*$/i.exec(text);
+  if (roleMatch) {
+    role = roleMatch[1]!.toLowerCase() === 'expected' ? 'expected' : 'offered';
+    text = text.slice(0, roleMatch.index).trim();
+  }
+
+  let currency: string | null = null;
+  for (const [symbol, code] of Object.entries(CURRENCY_SYMBOL_MAP)) {
+    if (text.includes(symbol)) {
+      if (currency && currency !== code) return null;
+      currency = code;
+      text = text.split(symbol).join(' ').trim();
+    }
+  }
+
+  const leadingCode = /^([A-Za-z]{3})(?=[\s0-9])/.exec(text);
+  if (leadingCode) {
+    const code = leadingCode[1]!.toUpperCase();
+    if (!KNOWN_CURRENCIES.has(code)) return null;
+    if (currency && currency !== code) return null;
+    currency = code;
+    text = text.slice(leadingCode[0].length).trim();
+  }
+
+  const trailingCode = /(?<=[\s0-9])([A-Za-z]{3})$/.exec(text);
+  if (trailingCode) {
+    const code = trailingCode[1]!.toUpperCase();
+    if (!KNOWN_CURRENCIES.has(code)) return null;
+    if (currency && currency !== code) return null;
+    currency = code;
+    text = text.slice(0, trailingCode.index).trim();
+  }
+
+  // Any remaining letters mean invalid text like "abc" or "1500 widgets".
+  if (/[A-Za-z]/.test(text)) return null;
+
+  const numClean = text.replace(/\s+/g, '');
+  const normalized = normalizeDecimalToken(numClean);
+  if (!normalized) return null;
+
+  const resolvedCurrency = (currency ?? fallbackCurrency).trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(resolvedCurrency)) return null;
+
+  const exact = parseQuoteAmount(normalized, resolvedCurrency);
+  if (exact !== null) {
+    return { amount: exact, currency: resolvedCurrency, role };
+  }
+
+  const major = Number(normalized);
+  if (!Number.isFinite(major) || major < 0) return null;
+  const minor = Math.round(major * 10 ** currencyFractionDigits(resolvedCurrency));
+  if (!Number.isSafeInteger(minor) || minor < 0) return null;
+  return { amount: minor, currency: resolvedCurrency, role };
+}
+
+export function formatMoneyDisplay(
+  amountMinor: number,
+  currency: string,
+  role?: string,
+): string {
+  const code = currency.trim().toUpperCase();
+  const digits = currencyFractionDigits(code);
+  const major = quoteMajorUnits(amountMinor, code);
+  const formatted = major.toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  return role === 'expected' ? `${code} ${formatted} (expected)` : `${code} ${formatted}`;
+}
+
+function tryParseStructuredJson(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatStructuredRecordValue(val: Record<string, unknown>): string | null {
+  if (typeof val['amount'] === 'number' && typeof val['currency'] === 'string') {
+    const role = typeof val['role'] === 'string' ? val['role'] : undefined;
+    return formatMoneyDisplay(val['amount'], val['currency'], role);
+  }
+  if (typeof val['local_date'] === 'string') {
+    return val['local_date'];
+  }
+  if (typeof val['instant'] === 'string') {
+    return val['instant'].slice(0, 16).replace('T', ' ');
+  }
+  if (val['kind'] === 'date' && typeof val['local_date'] === 'string') {
+    return val['local_date'];
+  }
+  if (val['kind'] === 'instant' && typeof val['at'] === 'string') {
+    return val['at'].slice(0, 16).replace('T', ' ');
+  }
+  return null;
+}
+
+/**
+ * Format any cell for DOM display so raw JSON never leaks into grid cells.
+ */
+export function formatCellDisplay(
+  column: Pick<RecordColumn, 'id' | 'type'>,
+  rawDisplay: string,
+  semanticValue?: RecordValue,
+): string {
+  if (semanticValue && typeof semanticValue === 'object' && !Array.isArray(semanticValue)) {
+    const formatted = formatStructuredRecordValue(semanticValue as Record<string, unknown>);
+    if (formatted !== null) {
+      return formatted;
+    }
+  }
+  const parsedJson = tryParseStructuredJson(rawDisplay);
+  if (parsedJson) {
+    const formatted = formatStructuredRecordValue(parsedJson);
+    if (formatted !== null) return formatted;
+  }
+  if ((column.type === 'currency' || column.id === 'value' || column.id === 'quote') && rawDisplay) {
+    const parsed = parseMoneyInput(rawDisplay);
+    if (parsed) {
+      return formatMoneyDisplay(parsed.amount, parsed.currency, parsed.role);
+    }
+  }
+  return rawDisplay;
+}
+
+export function normalizeRange(a: CellCoord, b: CellCoord): CellRange {
+  return {
+    startRow: Math.min(a.row, b.row),
+    endRow: Math.max(a.row, b.row),
+    startCol: Math.min(a.col, b.col),
+    endCol: Math.max(a.col, b.col),
+  };
+}
+
+export function isCellInRange(row: number, col: number, range: CellRange | null): boolean {
+  if (!range) return false;
+  return (
+    row >= range.startRow &&
+    row <= range.endRow &&
+    col >= range.startCol &&
+    col <= range.endCol
+  );
+}
+
+export function formatRangeAsTsv(matrix: string[][]): string {
+  const escape = (text: string) => {
+    const clean = text.replace(/\r/g, '');
+    return /[\t\n"]/.test(clean) ? `"${clean.replace(/"/g, '""')}"` : clean;
+  };
+  return matrix.map((line) => line.map(escape).join('\t')).join('\n');
+}
+
+export function parseTsvClipboard(raw: string): string[][] {
+  const text = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!text) return [];
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"' && cell === '') {
+      inQuotes = true;
+      continue;
+    }
+    if (ch === '\t') {
+      row.push(cell);
+      cell = '';
+      continue;
+    }
+    if (ch === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+      continue;
+    }
+    cell += ch;
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+  // Strip single trailing empty line added by Excel/Sheets copy
+  if (rows.length > 1 && rows[rows.length - 1]!.length === 1 && rows[rows.length - 1]![0] === '') {
+    rows.pop();
+  }
+  return rows;
+}
+
+export function computeSelectionStats(
+  cells: Array<{
+    column: Pick<RecordColumn, 'id' | 'type' | 'calculation'>;
+    display: string;
+    semantic?: RecordValue;
+  }>,
+): SelectionStats {
+  let numericCount = 0;
+  let sum = 0;
+  let currency: string | null = null;
+  let mixedCurrency = false;
+
+  for (const cell of cells) {
+    const { column, display, semantic } = cell;
+    const isMoneyCol =
+      column.type === 'currency' ||
+      column.id === 'value' ||
+      column.id === 'quote' ||
+      column.calculation?.targetType === 'currency';
+    const isNumericCol =
+      column.type === 'number' ||
+      column.type === 'calculation' ||
+      isMoneyCol;
+
+    if (semantic && typeof semantic === 'object' && 'amount' in semantic && 'currency' in semantic) {
+      const code = String((semantic as { currency: string }).currency).toUpperCase();
+      const major = quoteMajorUnits((semantic as { amount: number }).amount, code);
+      if (Number.isFinite(major)) {
+        numericCount += 1;
+        sum += major;
+        if (currency === null) currency = code;
+        else if (currency !== code) mixedCurrency = true;
+        continue;
+      }
+    }
+
+    if (isMoneyCol && display.trim()) {
+      const parsed = parseMoneyInput(display);
+      if (parsed) {
+        const major = quoteMajorUnits(parsed.amount, parsed.currency);
+        numericCount += 1;
+        sum += major;
+        if (currency === null) currency = parsed.currency;
+        else if (currency !== parsed.currency) mixedCurrency = true;
+        continue;
+      }
+    }
+
+    if (isNumericCol && display.trim()) {
+      if (typeof semantic === 'number' && Number.isFinite(semantic)) {
+        numericCount += 1;
+        sum += semantic;
+        continue;
+      }
+      const cleaned = display.trim().replace(/,/g, '');
+      if (/^-?\d+(\.\d+)?$/.test(cleaned)) {
+        const num = Number(cleaned);
+        if (Number.isFinite(num)) {
+          numericCount += 1;
+          sum += num;
+        }
+      }
+    }
+  }
+
+  return {
+    selectedCells: cells.length,
+    numericCount,
+    sum,
+    avg: numericCount > 0 ? sum / numericCount : 0,
+    currency: mixedCurrency ? null : currency,
+    mixedCurrency,
+  };
+}
+
+export function computeAutoFitWidth(
+  columnName: string,
+  values: string[],
+  minWidth = 96,
+  maxWidth = 420,
+): number {
+  let maxChars = columnName.length + 5;
+  const sampleLimit = Math.min(values.length, 200);
+  for (let i = 0; i < sampleLimit; i++) {
+    const len = values[i]?.length ?? 0;
+    if (len > maxChars) maxChars = len;
+  }
+  const estimated = Math.round(maxChars * 7.5 + 36);
+  return Math.max(minWidth, Math.min(maxWidth, estimated));
 }
 
 export interface PastePlan {

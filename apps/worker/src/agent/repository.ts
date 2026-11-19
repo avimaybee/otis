@@ -3,6 +3,7 @@ import { readFollowUps } from '../entities/followups.js';
 import { listMembers } from '@otis/identity';
 import { normalizeName, levenshteinDistance } from '@otis/ledger';
 import { unifiedWorkspaceSearch } from '../unifiedSearch.js';
+import { extractQueryTerms, retrieveWorkspaceSources, type RetrievalEnv } from '../retrieval/index.js';
 /**
  * @otis/worker/agent/repository
  * Guarded execution bridge mapping agent tools to ledger commands,
@@ -496,6 +497,8 @@ export interface ExecuteAgentToolParams {
   toolName: string;
   toolArgs: unknown;
   maxDailyActions?: number;
+  retrieval?: Partial<RetrievalEnv>;
+  vectorCache?: Map<string, number[]>;
 }
 
 export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<CommandResult> {
@@ -606,57 +609,130 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
     case 'find_entities': {
       const feArgs = args as FindEntitiesToolArgs;
       const queryTrim = (feArgs.query || '').trim();
-      const likePattern = `%${queryTrim}%`;
+      const esc = (s: string) => s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const likePattern = `%${esc(queryTrim)}%`;
+      const tokens = queryTrim ? extractQueryTerms(queryTrim, 6) : [];
+      const tokenClauses = tokens.map(() => `LOWER(name) LIKE ? ESCAPE '\\'`);
+      const tokenBinds = tokens.map((t) => `%${esc(t)}%`);
+      const contactKey = queryTrim.includes('@')
+        ? contactComparison('email', queryTrim).toLowerCase()
+        : /\d/.test(queryTrim)
+          ? contactComparison('phone', queryTrim).toLowerCase()
+          : queryTrim.toLowerCase();
 
-      // Bounded candidate retrieval (SOL-22): prioritize matches and bound to 100 max
-      const entitiesRows =
-        (
-          await db
-            .prepare(
-              `SELECT id, name FROM entities WHERE workspace_id = ? AND (name LIKE ? OR id = ?) LIMIT 100`,
-            )
-            .bind(workspaceId, likePattern, queryTrim)
-            .all<{ id: string; name: string }>()
-        ).results || [];
-
-      const candidateEntities = entitiesRows;
-      if (candidateEntities.length < 25) {
-        const fallbackRows =
-          (
+      const entitiesRows = queryTrim
+        ? (
             await db
               .prepare(
-                `SELECT id, name FROM entities WHERE workspace_id = ? ORDER BY updated_at DESC LIMIT 50`,
+                `SELECT id, name FROM entities
+                 WHERE workspace_id = ?
+                   AND (
+                     name LIKE ? ESCAPE '\\'
+                     OR id = ?
+                     ${tokenClauses.length > 0 ? `OR ${tokenClauses.join(' OR ')}` : ''}
+                     OR EXISTS (
+                       SELECT 1 FROM entity_contacts c
+                       WHERE c.workspace_id = entities.workspace_id AND c.entity_id = entities.id
+                         AND c.state = 'active'
+                         AND (c.value LIKE ? ESCAPE '\\' OR LOWER(c.comparison_key) LIKE ? ESCAPE '\\')
+                     )
+                   )
+                 LIMIT 60`,
+              )
+              .bind(
+                workspaceId,
+                likePattern,
+                queryTrim,
+                ...tokenBinds,
+                likePattern,
+                `%${esc(contactKey)}%`,
+              )
+              .all<{ id: string; name: string }>()
+          ).results || []
+        : (
+            await db
+              .prepare(
+                `SELECT id, name FROM entities WHERE workspace_id = ? ORDER BY updated_at DESC LIMIT 25`,
               )
               .bind(workspaceId)
               .all<{ id: string; name: string }>()
           ).results || [];
-        const seenIds = new Set(candidateEntities.map((r) => r.id));
-        for (const row of fallbackRows) {
-          if (!seenIds.has(row.id)) {
-            candidateEntities.push(row);
-            seenIds.add(row.id);
+
+      const candidateEntities = [...entitiesRows];
+      const seenCandidateIds = new Set(candidateEntities.map((r) => r.id));
+
+      if (queryTrim && (params.retrieval?.RETRIEVAL_INDEX || params.retrieval?.VECTORIZE_TEST_INDEX || candidateEntities.length === 0)) {
+        const sem = await retrieveWorkspaceSources(
+          { DB: db, STORAGE: params.storage, ...params.retrieval },
+          {
+            workspaceId,
+            actorUserId,
+            query: queryTrim,
+            kinds: ['entity'],
+            limit: 15,
+            vectorCache: params.vectorCache,
+          },
+        ).catch(() => null);
+        for (const hit of sem?.items ?? []) {
+          const eid = hit.entityId || hit.sourceId;
+          if (!seenCandidateIds.has(eid)) {
+            seenCandidateIds.add(eid);
+            candidateEntities.push({ id: eid, name: hit.entityName || hit.title });
           }
         }
       }
 
-      const aliasesRows =
-        (
-          await db
-            .prepare(
-              `SELECT id, entity_id, alias FROM entity_aliases WHERE workspace_id = ? AND (alias LIKE ? OR entity_id = ?) LIMIT 100`,
-            )
-            .bind(workspaceId, likePattern, queryTrim)
-            .all<{ id: string; entity_id: string; alias: string }>()
-        ).results || [];
+      const aliasTokenClauses = tokens.map(() => `LOWER(alias) LIKE ? ESCAPE '\\'`);
+      const aliasesRows = queryTrim
+        ? (
+            await db
+              .prepare(
+                `SELECT id, entity_id, alias FROM entity_aliases
+                 WHERE workspace_id = ?
+                   AND (alias LIKE ? ESCAPE '\\' OR entity_id = ? ${aliasTokenClauses.length > 0 ? `OR ${aliasTokenClauses.join(' OR ')}` : ''})
+                 LIMIT 60`,
+              )
+              .bind(workspaceId, likePattern, queryTrim, ...tokenBinds)
+              .all<{ id: string; entity_id: string; alias: string }>()
+          ).results || []
+        : [];
 
       const matchResult = rankEntityMatches(feArgs.query, candidateEntities, aliasesRows);
+      // Preserve semantic/contact entity candidates if string Levenshtein ranked 0
+      const mergedMatches = [...matchResult.candidates];
+      const mergedIds = new Set(mergedMatches.map((m) => m.id));
+      for (const cand of candidateEntities) {
+        if (!mergedIds.has(cand.id) && ((cand.name !== '' && !queryTrim) || !entitiesRows.some((e) => e.id === cand.id))) {
+          mergedIds.add(cand.id);
+          mergedMatches.push({
+            id: cand.id,
+            name: cand.name,
+            score: 0.7,
+            isExact: false,
+            isAlias: false,
+            isAccentFolded: false,
+          });
+        } else if (!mergedIds.has(cand.id) && queryTrim) {
+          // Contact match surfaced by entitiesRows SQL predicate
+          mergedIds.add(cand.id);
+          mergedMatches.push({
+            id: cand.id,
+            name: cand.name,
+            score: 0.8,
+            isExact: false,
+            isAlias: false,
+            isAccentFolded: false,
+          });
+        }
+      }
+
       const canonicalMatches = await canonicalEntityMap(
         db,
         workspaceId,
-        matchResult.candidates.map((c) => c.id),
+        mergedMatches.map((c) => c.id),
       );
       const seenCanonical = new Set<string>();
-      const deduplicated = matchResult.candidates.filter((c) => {
+      const deduplicated = mergedMatches.filter((c) => {
         const id = canonicalMatches.get(c.id)?.id;
         if (!id || seenCanonical.has(id)) return false;
         seenCanonical.add(id);
@@ -766,6 +842,7 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
             workspaceId,
             actorUserId,
             args as SearchWorkspaceHistoryArgs,
+            { ...params.retrieval, STORAGE: params.storage, vectorCache: params.vectorCache },
           ),
         };
       } catch (error) {
@@ -1046,6 +1123,7 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
           actorUserId,
           queryText,
           limitPerCategory,
+          { env: { DB: db, STORAGE: params.storage, ...params.retrieval }, vectorCache: params.vectorCache },
         );
         return {
           status: 'applied',
@@ -1310,6 +1388,14 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
           sql += ' AND e.occurred_at < ?';
           binds.push(qArgs.filters.to);
         }
+        if (qArgs.filters?.recorded_from) {
+          sql += ' AND e.recorded_at >= ?';
+          binds.push(qArgs.filters.recorded_from);
+        }
+        if (qArgs.filters?.recorded_to) {
+          sql += ' AND e.recorded_at < ?';
+          binds.push(qArgs.filters.recorded_to);
+        }
         if (qArgs.cursor) {
           const seq = Number(qArgs.cursor);
           if (!Number.isNaN(seq)) {
@@ -1317,7 +1403,13 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
             binds.push(seq);
           }
         }
-        sql += ` ORDER BY e.sequence DESC LIMIT ?`;
+        const orderSql =
+          qArgs.order === 'recorded'
+            ? 'e.recorded_at DESC, e.sequence DESC'
+            : qArgs.order === 'occurred'
+              ? 'e.occurred_at DESC, e.sequence DESC'
+              : 'e.sequence DESC';
+        sql += ` ORDER BY ${orderSql} LIMIT ?`;
         binds.push(limit);
         const rows =
           (
@@ -1641,6 +1733,67 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
               .bind(...likeBinds)
               .all()
           ).results || [];
+      }
+
+      if (params.retrieval?.RETRIEVAL_INDEX || params.retrieval?.VECTORIZE_TEST_INDEX) {
+        const sem = await retrieveWorkspaceSources(
+          { DB: db, STORAGE: params.storage, ...params.retrieval },
+          {
+            workspaceId,
+            actorUserId,
+            query: smArgs.query,
+            kinds: ['memory'],
+            limit,
+            vectorCache: params.vectorCache,
+          },
+        ).catch(() => null);
+        if (sem) {
+          let familySet: Set<string> | null = null;
+          if (entitySubject && smArgs.subject_id) {
+            const resolved = await canonicalEntityMap(db, workspaceId, [smArgs.subject_id]).catch(() => new Map());
+            const rootId = resolved.get(smArgs.subject_id)?.id ?? smArgs.subject_id;
+            const fam = (
+              await db
+                .prepare(`SELECT source_entity_id FROM entity_redirects WHERE workspace_id = ? AND target_entity_id = ?`)
+                .bind(workspaceId, rootId)
+                .all<{ source_entity_id: string }>()
+            ).results ?? [];
+            familySet = new Set([rootId, smArgs.subject_id, ...fam.map((r) => r.source_entity_id)]);
+          }
+          const seenIds = new Set(rows.map((r) => String(r['id'])));
+          for (const hit of sem.items) {
+            if (!hit.matchedBy.includes('semantic')) continue;
+            if (seenIds.has(hit.sourceId)) continue;
+            const extra = hit.extra as {
+              scope?: string;
+              category?: string;
+              content?: string;
+              created_at?: string;
+              business_revision?: number;
+            } | undefined;
+            if (smArgs.scope && extra?.scope !== smArgs.scope) continue;
+            if (smArgs.subject_id) {
+              if (familySet) {
+                if (!hit.entityId || !familySet.has(hit.entityId)) continue;
+              } else if (hit.entityId !== smArgs.subject_id) {
+                continue;
+              }
+            }
+            seenIds.add(hit.sourceId);
+            rows.push({
+              id: hit.sourceId,
+              scope: extra?.scope ?? 'workspace',
+              subject_id: hit.entityId ?? null,
+              category: extra?.category ?? 'other_context',
+              content: extra?.content ?? hit.snippet,
+              status: 'active',
+              observed_at: hit.occurredAt ?? new Date().toISOString(),
+              created_at: extra?.created_at ?? hit.occurredAt ?? new Date().toISOString(),
+              business_revision: Number(extra?.business_revision ?? 0),
+            });
+            if (rows.length >= limit) break;
+          }
+        }
       }
 
       return { status: 'applied', action_id: actionId, data: rows };
@@ -2166,46 +2319,60 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
     case 'upsert_entity': {
       const ueArgs = args as UpsertEntityToolArgs;
       const nameTrim = (ueArgs.name || '').trim();
-      const likePattern = `%${nameTrim}%`;
+      const esc = (s: string) => s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      const likePattern = `%${esc(nameTrim)}%`;
+      const tokens = nameTrim ? extractQueryTerms(nameTrim, 5) : [];
+      const tokenClauses = tokens.map(() => `LOWER(name) LIKE ? ESCAPE '\\'`);
+      const tokenBinds = tokens.map((t) => `%${esc(t)}%`);
 
-      // Match first to avoid near-duplicates (SOL-22 bounded candidates)
+      // Bounded candidate retrieval without full-workspace fallback scan
       const entitiesRows =
         (
           await db
             .prepare(
-              `SELECT id, name FROM entities WHERE workspace_id = ? AND (name LIKE ? OR id = ?) LIMIT 100`,
+              `SELECT id, name FROM entities
+               WHERE workspace_id = ?
+                 AND (name LIKE ? ESCAPE '\\' OR id = ? ${tokenClauses.length > 0 ? `OR ${tokenClauses.join(' OR ')}` : ''})
+               LIMIT 40`,
             )
-            .bind(workspaceId, likePattern, nameTrim)
+            .bind(workspaceId, likePattern, nameTrim, ...tokenBinds)
             .all<{ id: string; name: string }>()
         ).results || [];
 
-      const candidateEntities = entitiesRows;
-      if (candidateEntities.length < 25) {
-        const fallbackRows =
-          (
-            await db
-              .prepare(
-                `SELECT id, name FROM entities WHERE workspace_id = ? ORDER BY updated_at DESC LIMIT 50`,
-              )
-              .bind(workspaceId)
-              .all<{ id: string; name: string }>()
-          ).results || [];
+      const candidateEntities = [...entitiesRows];
+      if (candidateEntities.length < 5 && (params.retrieval?.RETRIEVAL_INDEX || params.retrieval?.VECTORIZE_TEST_INDEX)) {
+        const sem = await retrieveWorkspaceSources(
+          { DB: db, STORAGE: params.storage, ...params.retrieval },
+          {
+            workspaceId,
+            actorUserId,
+            query: nameTrim,
+            kinds: ['entity'],
+            limit: 10,
+            vectorCache: params.vectorCache,
+          },
+        ).catch(() => null);
         const seenIds = new Set(candidateEntities.map((r) => r.id));
-        for (const row of fallbackRows) {
-          if (!seenIds.has(row.id)) {
-            candidateEntities.push(row);
-            seenIds.add(row.id);
+        for (const hit of sem?.items ?? []) {
+          const eid = hit.entityId || hit.sourceId;
+          if (!seenIds.has(eid)) {
+            seenIds.add(eid);
+            candidateEntities.push({ id: eid, name: hit.entityName || hit.title });
           }
         }
       }
 
+      const aliasTokenClauses = tokens.map(() => `LOWER(alias) LIKE ? ESCAPE '\\'`);
       const aliasesRows =
         (
           await db
             .prepare(
-              `SELECT id, entity_id, alias FROM entity_aliases WHERE workspace_id = ? AND (alias LIKE ? OR entity_id = ?) LIMIT 100`,
+              `SELECT id, entity_id, alias FROM entity_aliases
+               WHERE workspace_id = ?
+                 AND (alias LIKE ? ESCAPE '\\' OR entity_id = ? ${aliasTokenClauses.length > 0 ? `OR ${aliasTokenClauses.join(' OR ')}` : ''})
+               LIMIT 40`,
             )
-            .bind(workspaceId, likePattern, nameTrim)
+            .bind(workspaceId, likePattern, nameTrim, ...tokenBinds)
             .all<{ id: string; entity_id: string; alias: string }>()
         ).results || [];
 

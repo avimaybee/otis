@@ -23,7 +23,7 @@ export async function handleUnifiedSearch(
   const limit = limitParam ? Math.min(Math.max(1, parseInt(limitParam, 10) || 5), 20) : 5;
 
   try {
-    const results = await unifiedWorkspaceSearch(env.DB, workspaceId, scope.user.id, q, limit);
+    const results = await unifiedWorkspaceSearch(env.DB, workspaceId, scope.user.id, q, limit, { env });
     return jsonSuccess(results, 200, { 'x-request-id': requestId });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

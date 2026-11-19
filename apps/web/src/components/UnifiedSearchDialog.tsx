@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import type { UnifiedSearchResponse, UnifiedSearchResultItem } from '@otis/contracts';
 import { api } from '../api/client.js';
 import { Overlay } from './Overlay.js';
+import { Alert, AlertDescription } from './ui/alert.js';
 import { Input } from './ui/input.js';
 import { Button } from './ui/button.js';
 import {
@@ -33,6 +34,8 @@ export function UnifiedSearchDialog({
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<UnifiedSearchResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -40,6 +43,7 @@ export function UnifiedSearchDialog({
     if (open) {
       setQuery('');
       setResults(null);
+      setError('');
       setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [open]);
@@ -60,6 +64,7 @@ export function UnifiedSearchDialog({
   useEffect(() => {
     if (!query.trim()) {
       setResults(null);
+      setError('');
       setLoading(false);
       return;
     }
@@ -69,15 +74,19 @@ export function UnifiedSearchDialog({
     abortRef.current = controller;
 
     setLoading(true);
+    setError('');
     const timer = setTimeout(() => {
       api
         .unifiedSearch(workspaceId, query.trim(), 5, controller.signal)
         .then((res) => {
           setResults(res);
+          setError('');
           setLoading(false);
         })
-        .catch(() => {
+        .catch((err) => {
           if (controller.signal.aborted) return;
+          setResults(null);
+          setError(err instanceof Error && err.message ? err.message : 'Search could not be completed. Try again.');
           setLoading(false);
         });
     }, 180);
@@ -86,7 +95,7 @@ export function UnifiedSearchDialog({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [workspaceId, query]);
+  }, [workspaceId, query, reloadTick]);
 
   if (!open) return null;
 
@@ -105,7 +114,8 @@ export function UnifiedSearchDialog({
     }
   };
 
-  const hasAnyResults = results && results.total_matches > 0;
+  const returnedCount = results ? (results.returned_count ?? results.total_matches) : 0;
+  const hasAnyResults = Boolean(results && returnedCount > 0);
 
   return (
     <Overlay label="Unified Workspace Search" className="otis-overlay--dialog" onClose={onClose}>
@@ -151,10 +161,29 @@ export function UnifiedSearchDialog({
             </div>
           )}
 
-          {!loading && query.trim() && !hasAnyResults && (
+          {!loading && error && query.trim() && (
+            <Alert variant="destructive" className="my-2">
+              <AlertDescription className="flex items-center justify-between gap-2">
+                <span>{error}</span>
+                <Button variant="outline" size="sm" type="button" onClick={() => setReloadTick((tick) => tick + 1)}>
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {!loading && !error && query.trim() && !hasAnyResults && !results?.partial && (
             <div className="py-8 text-center text-muted-foreground text-sm">
               No results found for &ldquo;{query}&rdquo; across clients, notes, quotes, tasks, files, or chats.
             </div>
+          )}
+
+          {!loading && results?.partial && (
+            <Alert className="mb-3">
+              <AlertDescription className="text-xs text-muted-foreground">
+                Some categories could not be searched right now ({(results.failed_categories ?? []).join(', ').replaceAll('_', ' & ')}). Showing available matches.
+              </AlertDescription>
+            </Alert>
           )}
 
           {!loading && results && hasAnyResults && (

@@ -12,8 +12,11 @@
 
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
 import { readJsonBody, requireWorkspaceScope } from './scope.js';
-import { readRecordsPage } from '../records/read.js';
+import { formatRecordValueDisplay, readRecordsPage } from '../records/read.js';
 import type { Env } from '../index.js';
+import { publishRetrievalHint } from '../retrieval/index.js';
+import { liveChatBus } from '../chat/liveBus.js';
+import { checkMembership, extractSessionToken, verifySession } from '@otis/identity';
 import {
   executeLedgerCommand,
   getWorkspaceRevision,
@@ -28,13 +31,190 @@ import type {
   RecordList,
   RecordRef,
   RecordRow,
+  RecordsConflictDetail,
   RecordsResponse,
   RecordsSaveRequest,
   RecordsSaveResponse,
+  RecordsStreamAffectedValue,
+  RecordsStreamChangeEvent,
+  RecordsStreamEventName,
   RecordsViewQuery,
   RecordValue,
 } from '@otis/contracts';
-import { validateRecordsSaveRequest } from '@otis/contracts';
+import { ACTIVITY_BOUNDS, validateRecordsSaveRequest } from '@otis/contracts';
+
+const sseEncoder = new TextEncoder();
+
+export interface RecordsStreamOptions {
+  workspaceId: string;
+  sessionToken: string;
+  userId: string;
+  now?: () => number;
+  maxStreamMs?: number;
+  heartbeatMs?: number;
+  requestId?: string;
+}
+
+function formatRecordsSseEvent(name: RecordsStreamEventName, data: unknown): Uint8Array {
+  return sseEncoder.encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+async function verifyRecordsStreamMembership(
+  db: D1Database,
+  options: RecordsStreamOptions,
+  cache: { sessionVerifiedAt: number; sessionValid: boolean; membershipVerifiedAt: number; membershipValid: boolean },
+  nowMs: number,
+): Promise<boolean> {
+  if (!options.sessionToken) return false;
+  if (!cache.sessionValid || nowMs - cache.sessionVerifiedAt > 30_000) {
+    const verified = await verifySession(db, options.sessionToken);
+    if (!verified || verified.user.id !== options.userId) {
+      cache.sessionValid = false;
+      return false;
+    }
+    cache.sessionValid = true;
+    cache.sessionVerifiedAt = nowMs;
+  }
+  if (!cache.membershipValid || nowMs - cache.membershipVerifiedAt > 30_000) {
+    const membership = await checkMembership(db, options.workspaceId, options.userId);
+    if (!membership) {
+      cache.membershipValid = false;
+      return false;
+    }
+    cache.membershipValid = true;
+    cache.membershipVerifiedAt = nowMs;
+  }
+  return true;
+}
+
+/**
+ * Zero-polling in-memory SSE stream for live records changes. Subscribes directly
+ * to liveChatBus and rechecks membership via 30s-cached reads on heartbeat ticks.
+ */
+export function createRecordsStream(db: D1Database, options: RecordsStreamOptions): Response {
+  const now = options.now ?? (() => Date.now());
+  const maxStreamMs = options.maxStreamMs ?? ACTIVITY_BOUNDS.MAX_STREAM_MS;
+  const heartbeatMs = options.heartbeatMs ?? ACTIVITY_BOUNDS.HEARTBEAT_MS;
+
+  let closed = false;
+  let currentRevision = 0;
+  const startedAt = now();
+  const sessionCache = {
+    sessionVerifiedAt: 0,
+    sessionValid: false,
+    membershipVerifiedAt: 0,
+    membershipValid: false,
+  };
+  let unsubscribeRecords: (() => void) | undefined;
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      controller.enqueue(sseEncoder.encode('retry: 2000\n\n'));
+
+      const cleanup = () => {
+        closed = true;
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        unsubscribeRecords?.();
+      };
+
+      const isMember = await verifyRecordsStreamMembership(db, options, sessionCache, now());
+      if (!isMember) {
+        controller.enqueue(formatRecordsSseEvent('membership_revoked', { workspace_id: options.workspaceId }));
+        cleanup();
+        controller.close();
+        return;
+      }
+
+      let initializing = true;
+      const buffered: RecordsStreamChangeEvent[] = [];
+      unsubscribeRecords = liveChatBus.subscribeRecords(options.workspaceId, (event) => {
+        if (closed) return;
+        if (initializing) {
+          if (buffered.length < 100) buffered.push(event);
+          return;
+        }
+        if (event.revision > currentRevision) currentRevision = event.revision;
+        try {
+          controller.enqueue(formatRecordsSseEvent('records_changed', event));
+        } catch {
+          cleanup();
+        }
+      });
+
+      const wsMeta = await getWorkspaceRevision(db, options.workspaceId);
+      currentRevision = wsMeta?.business_revision ?? 0;
+      initializing = false;
+
+      if (closed) {
+        cleanup();
+        return;
+      }
+
+      controller.enqueue(
+        formatRecordsSseEvent('ready', {
+          workspace_id: options.workspaceId,
+          revision: currentRevision,
+          occurred_at: new Date(now()).toISOString(),
+        }),
+      );
+
+      for (const queued of buffered) {
+        if (queued.revision === 0 || queued.revision > currentRevision) {
+          if (queued.revision > currentRevision) currentRevision = queued.revision;
+          controller.enqueue(formatRecordsSseEvent('records_changed', queued));
+        }
+      }
+
+      heartbeatTimer = setInterval(async () => {
+        if (closed) {
+          if (heartbeatTimer) clearInterval(heartbeatTimer);
+          return;
+        }
+        if (now() - startedAt >= maxStreamMs) {
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+          return;
+        }
+        try {
+          const valid = await verifyRecordsStreamMembership(db, options, sessionCache, now());
+          if (!valid) {
+            cleanup();
+            controller.enqueue(formatRecordsSseEvent('membership_revoked', { workspace_id: options.workspaceId }));
+            controller.close();
+            return;
+          }
+          controller.enqueue(
+            formatRecordsSseEvent('heartbeat', {
+              workspace_id: options.workspaceId,
+              revision: currentRevision,
+            }),
+          );
+        } catch {
+          cleanup();
+        }
+      }, heartbeatMs);
+    },
+    cancel() {
+      closed = true;
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      unsubscribeRecords?.();
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'x-request-id': options.requestId ?? crypto.randomUUID(),
+    },
+  });
+}
 
 async function readMembershipRevision(db: D1Database, workspaceId: string): Promise<number> {
   const row = await db
@@ -42,6 +222,46 @@ async function readMembershipRevision(db: D1Database, workspaceId: string): Prom
     .bind(workspaceId)
     .first<{ membership_revision: number }>();
   return row?.membership_revision ?? 0;
+}
+
+function isAssigneeColumnId(columnId: string | undefined): boolean {
+  if (!columnId) return false;
+  const normalized = columnId.toLowerCase().replace(/^[^:]+:/, '');
+  return (
+    normalized === 'assignee' ||
+    normalized === 'assignee_user_id' ||
+    normalized === 'assigned_user_id' ||
+    normalized === 'owner'
+  );
+}
+
+async function readWorkspaceMemberMap(db: D1Database, workspaceId: string): Promise<Record<string, string>> {
+  const res = await db
+    .prepare(
+      `SELECT u.id, u.display_name FROM users u JOIN workspace_users wu ON wu.user_id = u.id WHERE wu.workspace_id = ?`,
+    )
+    .bind(workspaceId)
+    .all<{ id: string; display_name: string | null }>();
+  const map: Record<string, string> = {};
+  for (const row of res.results ?? []) {
+    map[row.id] = row.display_name || 'Teammate';
+  }
+  return map;
+}
+
+function formatCellOrAssigneeDisplay(
+  columnId: string | undefined,
+  value: RecordValue | undefined,
+  memberMap: Record<string, string> | null,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (isAssigneeColumnId(columnId) && memberMap) {
+    if (value === null || value === '') return '';
+    if (typeof value === 'string') {
+      return value === 'Disputed' ? 'Disputed' : (memberMap[value] ?? 'Teammate');
+    }
+  }
+  return formatRecordValueDisplay(value, undefined, memberMap ?? undefined);
 }
 
 async function computeHash(data: string): Promise<string> {
@@ -80,6 +300,24 @@ export async function handleGetRecords(
 
 
     const url = new URL(request.url);
+    if (url.searchParams.get('stream') === 'sse') {
+      const token = extractSessionToken(request);
+      if (!token) {
+        return jsonError(401, 'unauthorized', 'Session token missing or expired.', requestId);
+      }
+      if (env.WORKSPACE_ACTOR) {
+        const actorId = env.WORKSPACE_ACTOR.idFromName(workspaceId);
+        const stub = env.WORKSPACE_ACTOR.get(actorId);
+        return stub.fetch(request);
+      }
+      return createRecordsStream(env.DB, {
+        workspaceId,
+        sessionToken: token,
+        userId: scope.user.id,
+        requestId,
+      });
+    }
+
     const payload = await readRecordsPage(env.DB, workspaceId, {
       list: url.searchParams.get('list') || url.searchParams.get('list_id') || undefined,
       limit: Math.min(Math.max(1, Number(url.searchParams.get('limit')) || 50), 100),
@@ -104,6 +342,7 @@ export async function handleSaveRecords(
   env: Env,
   workspaceId: string,
   requestId: string,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const scope = await requireWorkspaceScope(request, env.DB, workspaceId, requestId, {
     csrf: true,
@@ -334,47 +573,113 @@ export async function handleSaveRecords(
     ),
   ];
 
-  // 6. Read workspace revision and execute guarded ledger command
-  const wsMeta = await getWorkspaceRevision(env.DB, workspaceId);
-  if (!wsMeta) {
-    return jsonError(404, 'workspace_not_found', 'Workspace not found.', requestId);
-  }
-  const expectedRevision = body.expected_revision ?? wsMeta.business_revision;
-  const membershipRevision = await readMembershipRevision(env.DB, workspaceId);
+  // 6. Read workspace revision and execute guarded ledger command.
+  // When no explicit expected_revision was supplied, retry transient
+  // workspace revision races up to 2 times so concurrent edits to unrelated
+  // columns resolve against per-cell versions instead of throwing false 409s.
+  const explicitRevision = body.expected_revision !== undefined;
+  const maxAttempts = explicitRevision ? 1 : 3;
+  let result!: Awaited<ReturnType<typeof executeLedgerCommand>>;
 
-  const commandContext = {
-    workspace_id: workspaceId,
-    action_id: actionId,
-    expected_business_revision: expectedRevision,
-    actor: { kind: 'member' as const, user_id: scope.user.id },
-    membership_revision: membershipRevision,
-    request_id: requestId,
-    source_channel: 'web' as const,
-    source_message_id: msgId,
-  };
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const wsMeta = await getWorkspaceRevision(env.DB, workspaceId);
+    if (!wsMeta) {
+      return jsonError(404, 'workspace_not_found', 'Workspace not found.', requestId);
+    }
+    const expectedRevision = body.expected_revision ?? wsMeta.business_revision;
+    const membershipRevision = await readMembershipRevision(env.DB, workspaceId);
 
-  const result = await executeLedgerCommand(
-    env.DB,
-    commandContext,
-    'records_batch',
-    {
-      save_id: saveId,
+    const commandContext = {
+      workspace_id: workspaceId,
       action_id: actionId,
-      list_id: listId,
-      chunk_index: body.chunk_index ?? 0,
-      chunk_count: body.chunk_count ?? 1,
-      operations,
-    },
-    handleRecordsBatch,
-    extraStatements,
-    { extrasBeforeGuard: true },
-  );
+      expected_business_revision: expectedRevision,
+      actor: { kind: 'member' as const, user_id: scope.user.id },
+      membership_revision: membershipRevision,
+      request_id: requestId,
+      source_channel: 'web' as const,
+      source_message_id: msgId,
+    };
+
+    result = await executeLedgerCommand(
+      env.DB,
+      commandContext,
+      'records_batch',
+      {
+        save_id: saveId,
+        action_id: actionId,
+        list_id: listId,
+        chunk_index: body.chunk_index ?? 0,
+        chunk_count: body.chunk_count ?? 1,
+        operations,
+      },
+      handleRecordsBatch,
+      extraStatements,
+      { extrasBeforeGuard: true },
+    );
+
+    if (
+      result.status === 'conflict' &&
+      result.error?.code === 'revision_conflict' &&
+      !explicitRevision &&
+      attempt + 1 < maxAttempts
+    ) {
+      continue;
+    }
+    break;
+  }
 
   if (result.status === 'conflict') {
-    const detail = (result as unknown as { data?: { conflict?: unknown }; summary?: string })?.data?.conflict
-      ?? (result as unknown as { summary?: string })?.summary;
-    return jsonError(409, 'conflict', result.error?.message || 'Conflict detected.', requestId, false, {
-      conflict: detail,
+    const rawConflict = (result as unknown as { data?: { conflict?: RecordsConflictDetail }; summary?: string })?.data?.conflict;
+    let conflictDetail: RecordsConflictDetail | string | undefined =
+      rawConflict ?? (result as unknown as { summary?: string })?.summary;
+
+    if (rawConflict && typeof rawConflict === 'object') {
+      let resolvedValue = rawConflict.current_value;
+      if (
+        resolvedValue === undefined &&
+        rawConflict.target_ref?.kind === 'interaction' &&
+        rawConflict.current_token
+      ) {
+        try {
+          const evRow = await env.DB.prepare(
+            `SELECT payload_json FROM events WHERE workspace_id = ? AND id = ? LIMIT 1`,
+          )
+            .bind(workspaceId, rawConflict.current_token)
+            .first<{ payload_json: string }>();
+          if (evRow?.payload_json) {
+            const p = JSON.parse(evRow.payload_json) as Record<string, unknown>;
+            if (typeof p['amount'] === 'number' && typeof p['currency'] === 'string') {
+              resolvedValue = {
+                amount: p['amount'],
+                currency: p['currency'].toUpperCase(),
+                role: p['role'] === 'expected' ? 'expected' : 'offered',
+              };
+            } else if (typeof (p['text'] ?? p['summary'] ?? p['notes']) === 'string') {
+              resolvedValue = String(p['text'] ?? p['summary'] ?? p['notes']);
+            }
+          }
+        } catch {
+          // Return conflict details without payload enrichment on malformed JSON.
+        }
+      }
+      const conflictMemberMap =
+        resolvedValue !== undefined && isAssigneeColumnId(rawConflict.column_id)
+          ? await readWorkspaceMemberMap(env.DB, workspaceId)
+          : null;
+      const currentDisplay = formatCellOrAssigneeDisplay(
+        rawConflict.column_id,
+        resolvedValue,
+        conflictMemberMap,
+      );
+      conflictDetail = {
+        ...rawConflict,
+        ...(resolvedValue !== undefined ? { current_value: resolvedValue } : {}),
+        ...(currentDisplay !== undefined ? { current_display: currentDisplay } : {}),
+      };
+    }
+
+    return jsonError(409, 'conflict', result.error?.message || result.summary || 'Conflict detected.', requestId, false, {
+      conflict: conflictDetail,
     });
   }
 
@@ -399,6 +704,13 @@ export async function handleSaveRecords(
     committedRevision = refreshed?.business_revision;
   }
 
+  const hasAssigneeValues = resultData.affected_values?.some((entry) => isAssigneeColumnId(entry.column_id)) ?? false;
+  const affectedMemberMap = hasAssigneeValues ? await readWorkspaceMemberMap(env.DB, workspaceId) : null;
+  const enrichedAffectedValues: RecordsStreamAffectedValue[] | undefined = resultData.affected_values?.map((entry) => ({
+    ...entry,
+    display: formatCellOrAssigneeDisplay(entry.column_id, entry.value, affectedMemberMap) ?? '',
+  }));
+
   const responsePayload: RecordsSaveResponse & { saved: boolean; affectedCount: number } = {
     saved: true,
     status: result.status as 'applied' | 'already_applied',
@@ -406,10 +718,63 @@ export async function handleSaveRecords(
     action_id: actionId,
     affected_count: affectedCount,
     affectedCount,
-    affected_values: resultData.affected_values,
+    affected_values: enrichedAffectedValues,
     id_mappings: resultData.id_mappings,
     committed_revision: committedRevision,
   };
+
+  if (result.status === 'applied') {
+    publishRetrievalHint(undefined, env, workspaceId);
+
+    const requiresRefresh = operations.some(
+      (op) =>
+        op.op === 'row.create' ||
+        op.op === 'row.remove' ||
+        op.op === 'row.restore' ||
+        op.op === 'field.create' ||
+        op.op === 'field.update' ||
+        op.op === 'field.archive' ||
+        op.op === 'field.restore' ||
+        op.op === 'list.create' ||
+        op.op === 'list.update' ||
+        op.op === 'list.archive' ||
+        op.op === 'list.restore' ||
+        op.op === 'calculation.define',
+    );
+    const changeEvent: RecordsStreamChangeEvent = {
+      workspace_id: workspaceId,
+      revision: committedRevision ?? 0,
+      source: 'records_batch',
+      save_id: saveId,
+      actor_user_id: scope.user.id,
+      target_list_ids: [listId],
+      ...(enrichedAffectedValues && enrichedAffectedValues.length > 0
+        ? { affected_values: enrichedAffectedValues }
+        : {}),
+      requires_refresh: requiresRefresh,
+      occurred_at: new Date().toISOString(),
+    };
+    liveChatBus.publishRecordsChange(workspaceId, changeEvent);
+    if (env.WORKSPACE_ACTOR) {
+      const actorId = env.WORKSPACE_ACTOR.idFromName(workspaceId);
+      const stub = env.WORKSPACE_ACTOR.get(actorId);
+      const notifyPromise = stub
+        .fetch(
+          new Request('https://workspace-actor.internal/records-notify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'records_notify',
+              workspace_id: workspaceId,
+              event: changeEvent,
+            }),
+          }),
+        )
+        .catch(() => undefined);
+      if (ctx) ctx.waitUntil(notifyPromise);
+      else await notifyPromise;
+    }
+  }
 
   return jsonSuccess(responsePayload, 200, {
     'x-request-id': requestId,

@@ -1,5 +1,6 @@
 import type { Env } from '../index.js';
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
+import { dirtyRetrievalSourceStatement, publishRetrievalHint } from '../retrieval/index.js';
 import { requireWorkspaceScope } from '../routes/scope.js';
 
 export interface MarkdownBinding {
@@ -444,7 +445,16 @@ export async function processDocumentExtractions(
         )
         .first();
       if (!stored) await env.STORAGE.delete(resultKey);
-      else completed++;
+      else {
+        completed++;
+        await dirtyRetrievalSourceStatement(env.DB, {
+          workspaceId: job.workspace_id,
+          sourceKind: 'document',
+          sourceId: job.media_id,
+          sourceUpdatedAt: new Date().toISOString(),
+        }).run().catch(() => undefined);
+        publishRetrievalHint(undefined, env, job.workspace_id);
+      }
     } catch {
       await env.STORAGE.delete(resultKey).catch(() => undefined);
       await env.DB.prepare(

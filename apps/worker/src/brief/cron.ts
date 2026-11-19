@@ -18,6 +18,7 @@ export interface ProcessScheduledBriefsResult {
 export async function processScheduledDailyBriefs(
   db: D1Database,
   nowIso: string = new Date().toISOString(),
+  opts?: { onActivityCommitted?: (workspaceId: string, chatId: string) => Promise<void> | void },
 ): Promise<ProcessScheduledBriefsResult> {
   const result: ProcessScheduledBriefsResult = {
     evaluated: 0,
@@ -58,6 +59,13 @@ export async function processScheduledDailyBriefs(
 
       if (outcome.status === 'ready' || outcome.status === 'empty') {
         result.generated++;
+        if (outcome.status === 'ready' && outcome.chatId) {
+          try {
+            await opts?.onActivityCommitted?.(row.workspace_id, outcome.chatId);
+          } catch {
+            // Best-effort live SSE catch-up hint; durable activity is already committed.
+          }
+        }
       } else {
         result.skipped++;
       }

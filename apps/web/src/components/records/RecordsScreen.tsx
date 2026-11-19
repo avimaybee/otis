@@ -19,10 +19,10 @@ import type {
   RecordRow,
   RecordValue,
 } from './types.js';
-import type { RecordsResponse } from '@otis/contracts';
-import { RecordsControlBar, RecordsEditBar, type SortSpec } from './RecordsControlBar.js';
+import { quoteMajorUnits, type RecordsResponse, type RecordsStreamChangeEvent } from '@otis/contracts';
+import { RecordsControlBar, RecordsEditBar, type RecordConflictComparison, type SortSpec } from './RecordsControlBar.js';
 import { RecordsTable } from './RecordsTable.js';
-import { buildSaveChunks, remapPendingChunks, canUseCanvasGrid, planPaste, type GridCellEdit } from './gridCore.js';
+import { buildSaveChunks, remapPendingChunks, planPaste, parseMoneyInput, type GridCellEdit } from './gridCore.js';
 import { RecordRowList } from './RecordRowList.js';
 import { RecordRowEditor } from './RecordRowEditor.js';
 import { AddColumnDialog } from './AddColumnDialog.js';
@@ -31,7 +31,7 @@ import { RecordsHistorySheet } from './RecordsHistorySheet.js';
 import { AskOtisPane } from './AskOtisPane.js';
 import { UnifiedSearchDialog } from '../UnifiedSearchDialog.js';
 import { DuplicateMergeDialog } from '../DuplicateMergeDialog.js';
-import { useRecordsDraft, buildRecordsContext, displayValue, mergeRecordsPatch, type RecordsBase, type SaveManifest } from './useRecordsDraft.js';
+import { useRecordsDraft, buildRecordsContext, displayValue, mergeRecordsPatch, type OverlayRow, type RecordsBase, type SaveManifest } from './useRecordsDraft.js';
 import { storeRecordsDraft, loadRecordsDraft } from './recordsDraftStore.js';
 import type { RecordEdit, RecordFieldType } from './types.js';
 
@@ -61,25 +61,8 @@ export interface RecordsScreenProps {
 }
 
 const PAGE_LIMIT = 50;
-
-const SORT_OPTIONS: Record<string, Array<{ id: string; label: string }>> = {
-  leads: [
-    { id: 'created', label: 'Created' },
-    { id: 'updated', label: 'Recently changed' },
-    { id: 'name', label: 'Name' },
-    { id: 'status', label: 'Status' },
-  ],
-  tasks: [
-    { id: 'due', label: 'Due date' },
-    { id: 'title', label: 'Title' },
-    { id: 'created', label: 'Created' },
-  ],
-  notes: [{ id: 'occurred', label: 'Date' }],
-  drafts: [
-    { id: 'updated', label: 'Recently changed' },
-    { id: 'title', label: 'Title' },
-  ],
-};
+const PEER_HIGHLIGHT_MS = 5000;
+const AUTO_SAVE_DEBOUNCE_MS = 600;
 
 const DEFAULT_SORTS: Record<string, SortSpec> = {
   leads: { column: 'created', dir: 'asc' },
@@ -88,6 +71,10 @@ const DEFAULT_SORTS: Record<string, SortSpec> = {
   drafts: { column: 'updated', dir: 'desc' },
 };
 
+function defaultSortForList(listId: string): SortSpec {
+  return DEFAULT_SORTS[listId] ?? { column: 'created', dir: 'asc' };
+}
+
 function listKindOf(sourceKind: string | undefined, fallback: RecordRef['kind']): RecordRef['kind'] {
   if (sourceKind === 'entity' || sourceKind === 'task' || sourceKind === 'interaction' || sourceKind === 'draft' || sourceKind === 'custom') {
     return sourceKind;
@@ -95,7 +82,7 @@ function listKindOf(sourceKind: string | undefined, fallback: RecordRef['kind'])
   return fallback;
 }
 
-function parseTextInput(column: RecordColumn, text: string): RecordValue {
+function parseTextInput(column: RecordColumn, text: string, existingValue?: RecordValue): RecordValue {
   if (column.type === 'number') {
     if (text.trim() === '') return text;
     const numeric = Number(text);
@@ -103,11 +90,381 @@ function parseTextInput(column: RecordColumn, text: string): RecordValue {
   }
   if (column.type === 'boolean') {
     const lowered = text.trim().toLowerCase();
-    if (lowered === 'true') return true;
-    if (lowered === 'false') return false;
+    if (lowered === 'true' || lowered === 'yes') return true;
+    if (lowered === 'false' || lowered === 'no') return false;
+    return text;
+  }
+  if (column.type === 'currency' || column.id === 'value' || column.id === 'quote') {
+    if (text.trim() === '') return text;
+    const existingObj = existingValue && typeof existingValue === 'object' && 'currency' in existingValue
+      ? (existingValue as { currency?: string; role?: string })
+      : null;
+    const fallbackCurrency = existingObj?.currency ? String(existingObj.currency) : 'USD';
+    const fallbackRole = existingObj?.role === 'expected' ? 'expected' : 'offered';
+    const parsed = parseMoneyInput(text, fallbackCurrency, fallbackRole);
+    if (!parsed) return text;
+    if (column.id === 'value' || column.id === 'quote' || column.binding?.kind === 'interaction') {
+      return parsed;
+    }
+    return { amount: parsed.amount, currency: parsed.currency };
+  }
+  if (column.type === 'date' || column.id === 'due') {
+    const trimmed = text.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      const isTaskDue = column.id === 'due' || column.binding?.kind === 'task_property';
+      if (isTaskDue) {
+        const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+        return { kind: 'date', local_date: trimmed, timezone };
+      }
+      return { local_date: trimmed };
+    }
     return text;
   }
   return text;
+}
+
+function parseSortableNumber(raw: string): number | null {
+  const cleaned = raw.trim().replace(/,/g, '');
+  if (!cleaned || !/^-?\d+(\.\d+)?$/.test(cleaned)) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseSortableMoney(row: OverlayRow, columnId: string): { value: number; currency: string } | null {
+  const semantic = row.record_cells?.[columnId]?.value;
+  if (semantic && typeof semantic === 'object' && 'amount' in semantic && 'currency' in semantic) {
+    const code = String((semantic as { currency: string }).currency).toUpperCase();
+    const major = quoteMajorUnits(Number((semantic as { amount: number }).amount), code);
+    if (Number.isFinite(major)) return { value: major, currency: code };
+  }
+  if (typeof semantic === 'number' && Number.isFinite(semantic)) {
+    return { value: semantic, currency: '' };
+  }
+  const text = row.cells[columnId] ?? '';
+  if (!text.trim()) return null;
+  const parsed = parseMoneyInput(text);
+  if (parsed) {
+    return { value: quoteMajorUnits(parsed.amount, parsed.currency), currency: parsed.currency };
+  }
+  const num = parseSortableNumber(text);
+  return num !== null ? { value: num, currency: '' } : null;
+}
+
+function parseSortableDate(row: OverlayRow, columnId: string): number | null {
+  const semantic = row.record_cells?.[columnId]?.value;
+  if (semantic && typeof semantic === 'object') {
+    if ('local_date' in semantic) {
+      const ms = Date.parse(String((semantic as { local_date: string }).local_date));
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if ('instant' in semantic) {
+      const ms = Date.parse(String((semantic as { instant: string }).instant));
+      return Number.isFinite(ms) ? ms : null;
+    }
+    if ('kind' in semantic) {
+      const due = semantic as Record<string, unknown>;
+      if (due['kind'] === 'date' && typeof due['local_date'] === 'string') {
+        const ms = Date.parse(due['local_date']);
+        return Number.isFinite(ms) ? ms : null;
+      }
+      if (due['kind'] === 'instant' && typeof due['at'] === 'string') {
+        const ms = Date.parse(due['at']);
+        return Number.isFinite(ms) ? ms : null;
+      }
+    }
+  }
+  const text = (row.cells[columnId] ?? '').trim();
+  if (!text) return null;
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function rowTextForSort(row: OverlayRow, columnId: string): string {
+  const direct = row.cells[columnId];
+  if (direct !== undefined && direct !== '') return direct;
+  if (columnId === 'updated') return row.updatedAt ?? row.lifecycle_token ?? '';
+  if (columnId === 'occurred') return row.cells['date'] ?? '';
+  return '';
+}
+
+function compareOverlayRows(
+  a: OverlayRow,
+  b: OverlayRow,
+  column: RecordColumn | undefined,
+  columnId: string,
+  dir: 'asc' | 'desc',
+): number {
+  const sign = dir === 'desc' ? -1 : 1;
+  const aText = rowTextForSort(a, columnId).trim();
+  const bText = rowTextForSort(b, columnId).trim();
+
+  if (column?.type === 'currency' || columnId === 'value' || columnId === 'quote') {
+    const am = parseSortableMoney(a, columnId);
+    const bm = parseSortableMoney(b, columnId);
+    if (!am && !bm) return a.id.localeCompare(b.id);
+    if (!am) return 1;
+    if (!bm) return -1;
+    if (am.value !== bm.value) return (am.value - bm.value) * sign;
+    if (am.currency !== bm.currency) return am.currency.localeCompare(bm.currency) * sign;
+    return a.id.localeCompare(b.id);
+  }
+
+  if (column?.type === 'number') {
+    const an = typeof a.record_cells?.[columnId]?.value === 'number'
+      ? (a.record_cells[columnId]!.value as number)
+      : parseSortableNumber(aText);
+    const bn = typeof b.record_cells?.[columnId]?.value === 'number'
+      ? (b.record_cells[columnId]!.value as number)
+      : parseSortableNumber(bText);
+    if (an === null && bn === null) return a.id.localeCompare(b.id);
+    if (an === null) return 1;
+    if (bn === null) return -1;
+    if (an !== bn) return (an - bn) * sign;
+    return a.id.localeCompare(b.id);
+  }
+
+  if (column?.type === 'date' || columnId === 'due' || columnId === 'date' || columnId === 'updated' || columnId === 'occurred') {
+    const ad = parseSortableDate(a, columnId) ?? (aText ? Date.parse(aText) : Number.NaN);
+    const bd = parseSortableDate(b, columnId) ?? (bText ? Date.parse(bText) : Number.NaN);
+    const aValid = typeof ad === 'number' && Number.isFinite(ad);
+    const bValid = typeof bd === 'number' && Number.isFinite(bd);
+    if (aValid && bValid) {
+      if (ad !== bd) return (ad - bd) * sign;
+      return a.id.localeCompare(b.id);
+    }
+    if (!aText && !bText) return a.id.localeCompare(b.id);
+    if (!aText) return 1;
+    if (!bText) return -1;
+    const cmp = aText.localeCompare(bText, undefined, { sensitivity: 'base', numeric: true });
+    return cmp !== 0 ? cmp * sign : a.id.localeCompare(b.id);
+  }
+
+  if (column?.type === 'boolean') {
+    const ab = aText.toLowerCase() === 'true' ? 1 : aText.toLowerCase() === 'false' ? 0 : null;
+    const bb = bText.toLowerCase() === 'true' ? 1 : bText.toLowerCase() === 'false' ? 0 : null;
+    if (ab === null && bb === null) return a.id.localeCompare(b.id);
+    if (ab === null) return 1;
+    if (bb === null) return -1;
+    if (ab !== bb) return (ab - bb) * sign;
+    return a.id.localeCompare(b.id);
+  }
+
+  if (!aText && !bText) return a.id.localeCompare(b.id);
+  if (!aText) return 1;
+  if (!bText) return -1;
+  const cmp = aText.localeCompare(bText, undefined, { sensitivity: 'base', numeric: true });
+  return cmp !== 0 ? cmp * sign : a.id.localeCompare(b.id);
+}
+
+interface RecordsPatchPayload {
+  listId?: string;
+  targetListIds?: string[];
+  committedRevision?: number;
+  operations?: RecordEdit[];
+  affectedValues?: Array<{
+    row_ref: RecordRef;
+    column_id: string;
+    value: RecordValue;
+    display?: string;
+    version: string;
+  }>;
+  idMappings?: Record<string, string>;
+  members?: Record<string, string>;
+}
+
+function patchRowsWithValues(
+  rows: RecordRow[],
+  patch: RecordsPatchPayload,
+): RecordRow[] {
+  const mappings = patch.idMappings ?? {};
+  const valuesByRowId = new Map<string, NonNullable<RecordsPatchPayload['affectedValues']>>();
+  for (const av of patch.affectedValues ?? []) {
+    const targetId = mappings[av.row_ref.id] ?? av.row_ref.id;
+    let bucket = valuesByRowId.get(targetId);
+    if (!bucket) {
+      bucket = [];
+      valuesByRowId.set(targetId, bucket);
+    }
+    bucket.push(av);
+  }
+
+  const removedIds = new Set<string>();
+  const createdRows: RecordRow[] = [];
+  for (const op of patch.operations ?? []) {
+    if (op.op === 'row.remove') {
+      removedIds.add(mappings[op.row_ref.id] ?? op.row_ref.id);
+    } else if (op.op === 'item.remove') {
+      removedIds.add(mappings[op.source_ref.id] ?? op.source_ref.id);
+    } else if (op.op === 'row.create') {
+      const realId = mappings[op.row_ref.id] ?? op.row_ref.id;
+      const cells: Record<string, string> = {};
+      const recordCells: NonNullable<RecordRow['record_cells']> = {};
+      for (const [colId, val] of Object.entries(op.initial_values ?? {})) {
+        cells[colId] = displayValue(val as RecordValue);
+        recordCells[colId] = {
+          value: val as RecordValue,
+          state: 'clear',
+          version: 'saved',
+          binding: { kind: 'custom_row_value', column_id: colId },
+          editable: true,
+        };
+      }
+      createdRows.push({
+        id: realId,
+        ref: { kind: op.row_ref.kind, id: realId },
+        source: op.row_ref.kind,
+        cells,
+        record_cells: recordCells,
+      });
+    }
+  }
+
+  let changed = removedIds.size > 0 || createdRows.length > 0;
+  let nextRows = rows.filter((row) => !removedIds.has(row.id));
+
+  if (createdRows.length > 0) {
+    const existingIds = new Set(nextRows.map((r) => r.id));
+    const toPrepend = createdRows.filter((r) => !existingIds.has(r.id));
+    if (toPrepend.length > 0) {
+      nextRows = [...toPrepend, ...nextRows];
+    }
+  }
+
+  if (valuesByRowId.size > 0) {
+    nextRows = nextRows.map((row) => {
+      const updates = valuesByRowId.get(row.id);
+      if (!updates || updates.length === 0) return row;
+      changed = true;
+      const nextCells = { ...row.cells };
+      const nextRecordCells = { ...(row.record_cells ?? {}) };
+      for (const av of updates) {
+        const assigneeFallback = (av.column_id === 'assignee' || av.column_id === 'assignee_user_id') && typeof av.value === 'string'
+          ? patch.members?.[av.value]
+          : undefined;
+        const formatted = av.display ?? assigneeFallback ?? displayValue(av.value);
+        if (av.value === null && formatted === '') {
+          delete nextCells[av.column_id];
+        } else {
+          nextCells[av.column_id] = formatted;
+        }
+        const prevCell = nextRecordCells[av.column_id];
+        nextRecordCells[av.column_id] = {
+          value: av.value,
+          state: prevCell?.state ?? 'clear',
+          version: av.version,
+          binding: prevCell?.binding ?? { kind: 'custom_row_value', column_id: av.column_id },
+          editable: prevCell?.editable ?? true,
+          ...(prevCell?.source ? { source: prevCell.source } : {}),
+        };
+      }
+      return { ...row, cells: nextCells, record_cells: nextRecordCells };
+    });
+  }
+
+  return changed ? nextRows : rows;
+}
+
+function patchRecordsResponseData(
+  current: RecordsResponse | undefined,
+  patch: RecordsPatchPayload,
+): RecordsResponse | undefined {
+  if (!current) return current;
+  let nextLists = current.lists.map((list) => {
+    let nextColumns = list.columns;
+    let nextName = list.name;
+    let totalDelta = 0;
+
+    const targetListMatch = patch.targetListIds && patch.targetListIds.length > 0
+      ? patch.targetListIds.includes(list.id)
+      : (!patch.listId || list.id === patch.listId);
+
+    if (targetListMatch) {
+      for (const op of patch.operations ?? []) {
+        if (op.op === 'field.create' && !nextColumns.some((c) => c.id === op.field_id)) {
+          nextColumns = [
+            ...nextColumns,
+            {
+              id: op.field_id,
+              name: op.label,
+              type: op.type,
+              binding: { kind: 'custom_row_value', column_id: op.field_id },
+              capabilities: { sortable: true, filterable: true, editable: true },
+            },
+          ];
+        } else if (op.op === 'field.update') {
+          nextColumns = nextColumns.map((c) =>
+            c.id === op.field_id ? { ...c, name: op.label ?? c.name, type: op.type ?? c.type } : c,
+          );
+        } else if (op.op === 'field.archive') {
+          nextColumns = nextColumns.filter((c) => c.id !== op.field_id);
+        } else if (op.op === 'list.update' && op.list_id === list.id && op.name) {
+          nextName = op.name;
+        } else if (op.op === 'row.create') {
+          totalDelta += 1;
+        } else if (op.op === 'row.remove' || op.op === 'item.remove') {
+          totalDelta -= 1;
+        }
+      }
+    }
+
+    const shouldPatchRows = patch.targetListIds && patch.targetListIds.length > 0
+      ? targetListMatch
+      : true;
+    const nextRows = shouldPatchRows ? patchRowsWithValues(list.rows, patch) : list.rows;
+    const nextTotal = typeof list.total_rows === 'number'
+      ? Math.max(0, list.total_rows + totalDelta)
+      : list.total_rows;
+
+    if (
+      nextRows === list.rows
+      && nextColumns === list.columns
+      && nextName === list.name
+      && nextTotal === list.total_rows
+    ) {
+      return list;
+    }
+
+    return {
+      ...list,
+      name: nextName,
+      columns: nextColumns,
+      rows: nextRows,
+      ...(typeof nextTotal === 'number' ? { total_rows: nextTotal } : {}),
+    };
+  });
+
+  for (const op of patch.operations ?? []) {
+    if (op.op === 'list.create' && !nextLists.some((l) => l.id === op.list_id)) {
+      nextLists = [
+        ...nextLists,
+        {
+          id: op.list_id,
+          name: op.name,
+          source_kind: op.source_kind,
+          columns: [
+            {
+              id: 'name',
+              name: 'Name',
+              type: 'text',
+              width: 200,
+              is_core: true,
+              isCore: true,
+              capabilities: { sortable: true, filterable: true, editable: true },
+            },
+          ],
+          rows: [],
+          total_rows: 0,
+          next_cursor: null,
+        },
+      ];
+    }
+  }
+
+  return {
+    ...current,
+    lists: nextLists,
+    revision: typeof patch.committedRevision === 'number' ? patch.committedRevision : current.revision,
+  };
 }
 
 /** One-line human summary of staged operations for review banners. */
@@ -134,9 +491,18 @@ export function RecordsScreen(props: RecordsScreenProps) {
   const queryClient = useQueryClient();
   const [activeListId, setActiveListId] = useState<string>(() => props.listId ?? 'leads');
   const [searchInput, setSearchInput] = useState('');
-  const [search, setSearch] = useState('');
+  const [serverSearch, setServerSearch] = useState('');
   const [sorts, setSorts] = useState<Record<string, SortSpec>>({});
+  const [serverSorts, setServerSorts] = useState<Record<string, SortSpec>>({});
   const [statusFilter, setStatusFilter] = useState<string | null>(null);
+  const [serverStatusFilter, setServerStatusFilter] = useState<string | null>(null);
+  const [autoSave, setAutoSave] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<'connecting' | 'live' | 'resyncing' | 'closed'>(() =>
+    typeof globalThis.EventSource === 'undefined' ? 'closed' : 'connecting',
+  );
+  const [recentPeerCells, setRecentPeerCells] = useState<
+    Record<string, { rowId: string; columnId: string; actorName?: string; timestamp: number }>
+  >({});
   const [viewMode, setViewMode] = useState<'grid' | 'cards'>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px)').matches ? 'cards' : 'grid',
   );
@@ -161,15 +527,13 @@ export function RecordsScreen(props: RecordsScreenProps) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
   const gridRegionRef = useRef<HTMLDivElement>(null);
+  const ownSaveIdsRef = useRef<string[]>([]);
+  const lastSyncAtRef = useRef<number>(Date.now());
+  const savedMessageTimerRef = useRef<number | null>(null);
+  const peerClearTimerRef = useRef<number | null>(null);
 
-  const sort: SortSpec = sorts[activeListId] ?? DEFAULT_SORTS[activeListId] ?? { column: 'created', dir: 'asc' };
-
-  // Debounced server search: the list query covers the whole list, and the
-  // draft overlay pins changed rows the search excludes.
-  useEffect(() => {
-    const timer = window.setTimeout(() => setSearch(searchInput.trim()), 400);
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  const sort: SortSpec = sorts[activeListId] ?? defaultSortForList(activeListId);
+  const serverSort: SortSpec = serverSorts[activeListId] ?? defaultSortForList(activeListId);
 
   useEffect(() => {
     if (props.listId && props.listId !== activeListId) {
@@ -177,21 +541,31 @@ export function RecordsScreen(props: RecordsScreenProps) {
     }
   }, [props.listId]);
 
-  // A new scope resets paging, selection, and transient banners.
+  // Reset server search/filter when workspace or active list changes.
+  useEffect(() => {
+    setServerSearch('');
+    setServerStatusFilter(null);
+  }, [props.workspaceId, activeListId]);
+
+  // A new server query scope resets paging, selection, and transient banners.
   useEffect(() => {
     setExtraRows([]);
     setExtraCursor(undefined);
     setSelectedIds([]);
     setSelectedRowForEditor(null);
-  }, [props.workspaceId, activeListId, search, sort.column, sort.dir, statusFilter]);
+  }, [props.workspaceId, activeListId, serverSearch, serverSort.column, serverSort.dir, serverStatusFilter]);
 
   const recordsQuery = useQuery({
-    queryKey: qk.records(props.userId, props.workspaceId, activeListId, { search, sort: `${sort.column}:${sort.dir}`, status: statusFilter ?? '' }),
+    queryKey: qk.records(props.userId, props.workspaceId, activeListId, {
+      search: serverSearch,
+      sort: `${serverSort.column}:${serverSort.dir}`,
+      status: serverStatusFilter ?? '',
+    }),
     queryFn: ({ signal }) => api.getRecords(props.workspaceId, {
       list_id: activeListId,
-      search: search || undefined,
-      status: statusFilter ?? undefined,
-      sort: { column_id: sort.column, direction: sort.dir },
+      search: serverSearch || undefined,
+      status: serverStatusFilter ?? undefined,
+      sort: { column_id: serverSort.column, direction: serverSort.dir },
       limit: PAGE_LIMIT,
     }, signal),
     staleTime: 15_000,
@@ -205,9 +579,43 @@ export function RecordsScreen(props: RecordsScreenProps) {
   );
   const history = useMemo(() => response?.history ?? {}, [response]);
 
+  const effectiveNextCursor = extraCursor === undefined ? (activeServerList?.next_cursor ?? null) : extraCursor;
+  const hasNextPage = effectiveNextCursor !== null;
+  // When the unfiltered list is completely loaded in memory, search, status filter,
+  // and sorting execute locally in 0 ms with zero D1 network roundtrips.
+  const isCompleteLocal = Boolean(activeServerList)
+    && serverSearch === ''
+    && serverStatusFilter === null
+    && !hasNextPage;
+
+  // Sync search/status/sort to the server ONLY when the list is paged or already server-filtered.
+  useEffect(() => {
+    if (!activeServerList || isCompleteLocal) return;
+    const trimmed = searchInput.trim();
+    if (trimmed === serverSearch) return;
+    if (trimmed === '') {
+      setServerSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setServerSearch(trimmed), 350);
+    return () => window.clearTimeout(timer);
+  }, [activeServerList, isCompleteLocal, searchInput, serverSearch]);
+
+  useEffect(() => {
+    if (!activeServerList || isCompleteLocal) return;
+    if (statusFilter === serverStatusFilter) return;
+    setServerStatusFilter(statusFilter);
+  }, [activeServerList, isCompleteLocal, statusFilter, serverStatusFilter]);
+
+  useEffect(() => {
+    if (!activeServerList || isCompleteLocal) return;
+    if (sort.column === serverSort.column && sort.dir === serverSort.dir) return;
+    setServerSorts((prev) => ({ ...prev, [activeListId]: sort }));
+  }, [activeServerList, isCompleteLocal, activeListId, sort, serverSort]);
+
   const base: RecordsBase = useMemo(() => ({
     revision: response?.revision ?? 0,
-    rows: [...(activeServerList?.rows ?? []), ...extraRows],
+    rows: extraRows.length > 0 ? [...(activeServerList?.rows ?? []), ...extraRows] : (activeServerList?.rows ?? []),
     columns: activeServerList?.columns ?? [],
     lists: serverLists.map((l) => ({ id: l.id, name: l.name, source_kind: l.source_kind ?? 'custom' })),
   }), [response?.revision, activeServerList, extraRows, serverLists]);
@@ -239,23 +647,90 @@ export function RecordsScreen(props: RecordsScreenProps) {
 
   const columnById = useMemo(() => new Map(draft.columns.map((c) => [c.id, c])), [draft.columns]);
 
-  // Server owns search/status filtering over the whole list; the local view
-  // only drops removed rows. Changed rows the server filter excludes stay
-  // pinned with an explanation instead of vanishing.
-  const filteredRows = useMemo(() => {
-    return draft.rows.filter((r) => !draft.removedIds.has(r.id));
-  }, [draft.rows, draft.removedIds]);
+  const sortOptions = useMemo(() => {
+    const options: Array<{ id: string; label: string }> = [];
+    const seen = new Set<string>();
+    const add = (id: string, label: string) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      options.push({ id, label });
+    };
+    if (activeListId === 'tasks') {
+      add('due', 'Due date');
+      add('created', 'Created');
+    } else if (activeListId === 'notes') {
+      add('occurred', 'Date');
+    } else if (activeListId === 'drafts') {
+      add('updated', 'Recently changed');
+    } else {
+      add('created', 'Created');
+      add('updated', 'Recently changed');
+    }
+    for (const col of draft.columns) {
+      if (col.capabilities?.sortable === false) continue;
+      add(col.id, col.name);
+    }
+    return options;
+  }, [activeListId, draft.columns]);
 
-  // Changed rows the server search/status excludes stay pinned with an explanation.
+  const effectiveSearch = isCompleteLocal ? searchInput.trim() : serverSearch;
+  const effectiveStatus = isCompleteLocal ? statusFilter : serverStatusFilter;
+
+  const filteredRows = useMemo(() => {
+    const activeRows = draft.rows.filter((r) => !draft.removedIds.has(r.id));
+    if (!isCompleteLocal) return activeRows;
+
+    const searchNeedle = searchInput.trim().toLowerCase();
+    const statusNeedle = statusFilter ? statusFilter.trim().toLowerCase() : null;
+
+    let matching = activeRows;
+    if (statusNeedle || searchNeedle) {
+      matching = activeRows.filter((row) => {
+        if (statusNeedle) {
+          const rowStatus = String(row.cells['status'] ?? row.record_cells?.['status']?.value ?? '').trim().toLowerCase();
+          if (rowStatus !== statusNeedle) return false;
+        }
+        if (searchNeedle) {
+          if (row.id.toLowerCase().includes(searchNeedle)) return true;
+          for (const val of Object.values(row.cells)) {
+            if (val && val.toLowerCase().includes(searchNeedle)) return true;
+          }
+          return false;
+        }
+        return true;
+      });
+    }
+
+    const sortCol = columnById.get(sort.column);
+    if (sort.column === serverSort.column && sort.dir === serverSort.dir) {
+      return matching;
+    }
+    if (sort.column === serverSort.column && sort.dir !== serverSort.dir && !sortCol && sort.column !== 'updated' && sort.column !== 'occurred') {
+      const provisional = matching.filter((r) => r.provisional);
+      const saved = matching.filter((r) => !r.provisional).reverse();
+      return provisional.length > 0 ? [...provisional, ...saved] : saved;
+    }
+    return [...matching].sort((a, b) => compareOverlayRows(a, b, sortCol, sort.column, sort.dir));
+  }, [draft.rows, draft.removedIds, isCompleteLocal, searchInput, statusFilter, columnById, sort, serverSort]);
+
+  // Changed rows the active search/status excludes stay pinned with an explanation.
   const pinnedRows = useMemo(() => {
-    if (!search && !statusFilter) return [];
+    if (!effectiveSearch && !effectiveStatus) return [];
     const dirtyIds = new Set<string>();
     for (const op of draft.ops) {
       if (op.op === 'cell.set' || op.op === 'cell.clear') dirtyIds.add(op.row_ref.id);
       else if (op.op === 'row.create') dirtyIds.add(op.row_ref.id);
     }
-    return draft.rows.filter((r) => (dirtyIds.has(r.id) || r.provisional) && !filteredRows.some((f) => f.id === r.id));
-  }, [search, statusFilter, draft.ops, draft.rows, filteredRows]);
+    const visibleIds = new Set(filteredRows.map((f) => f.id));
+    return draft.rows.filter(
+      (r) => !draft.removedIds.has(r.id) && (dirtyIds.has(r.id) || r.provisional) && !visibleIds.has(r.id),
+    );
+  }, [effectiveSearch, effectiveStatus, draft.ops, draft.rows, draft.removedIds, filteredRows]);
+
+  const displayRows = useMemo(
+    () => (pinnedRows.length > 0 ? [...pinnedRows, ...filteredRows] : filteredRows),
+    [pinnedRows, filteredRows],
+  );
 
   // Dirty markers for the grid and editor: overlay rows already carry edited
   // values, so markers only flag which cells differ from the saved base.
@@ -279,12 +754,41 @@ export function RecordsScreen(props: RecordsScreenProps) {
     return markers;
   }, [draft.ops]);
 
+  // Saved base versions for conflict preconditions on grid gestures.
+  const baseVersions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of base.rows) {
+      for (const [columnId, cell] of Object.entries(row.record_cells ?? {})) {
+        map.set(`${row.id}:${columnId}`, cell.version);
+      }
+    }
+    return map;
+  }, [base]);
+
+  // Stable refs so grid & editor callbacks stay memoized across single-cell edits.
+  const rowsRef = useRef(draft.rows);
+  rowsRef.current = draft.rows;
+  const baseRowsRef = useRef(base.rows);
+  baseRowsRef.current = base.rows;
+  const columnByIdRef = useRef(columnById);
+  columnByIdRef.current = columnById;
+  const visibleColumnsRef = useRef(visibleColumns);
+  visibleColumnsRef.current = visibleColumns;
+  const filteredRowsRef = useRef(filteredRows);
+  filteredRowsRef.current = filteredRows;
+  const baseVersionsRef = useRef(baseVersions);
+  baseVersionsRef.current = baseVersions;
+  const activeServerListRef = useRef(activeServerList);
+  activeServerListRef.current = activeServerList;
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+
   const refOfRow = useCallback((rowId: string): RecordRef => {
-    const overlay = draft.rows.find((r) => r.id === rowId);
+    const overlay = rowsRef.current.find((r) => r.id === rowId);
     if (overlay?.ref) return overlay.ref;
-    const kind = listKindOf(activeServerList?.source_kind, 'custom');
+    const kind = listKindOf(activeServerListRef.current?.source_kind, 'custom');
     return { kind, id: rowId };
-  }, [draft.rows, activeServerList?.source_kind]);
+  }, []);
 
   // Personal view preferences load for this scope (state declared above).
   useEffect(() => {
@@ -312,17 +816,6 @@ export function RecordsScreen(props: RecordsScreenProps) {
     }
   }, [columnWidths, columnOrder, props.userId, props.workspaceId, activeListId]);
 
-  // Saved base versions for conflict preconditions on grid gestures.
-  const baseVersions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const row of base.rows) {
-      for (const [columnId, cell] of Object.entries(row.record_cells ?? {})) {
-        map.set(`${row.id}:${columnId}`, cell.version);
-      }
-    }
-    return map;
-  }, [base]);
-
   const [pasteReview, setPasteReview] = useState<{ rows: Array<{ rowId: string; values: string[] }> } | null>(null);
   const [patchReviews, setPatchReviews] = useState<import('@otis/contracts').RecordsPatch[]>([]);
 
@@ -337,13 +830,14 @@ export function RecordsScreen(props: RecordsScreenProps) {
     }
     // Merge onto the authoritative base: attach saved preconditions so the
     // later manual save still conflicts honestly, and drop anything invalid.
-    const staged = mergeRecordsPatch(draft.rows, patch.operations);
+    const staged = mergeRecordsPatch(rowsRef.current, patch.operations);
     if (staged.length > 0) {
       draft.stageOps(`Otis proposal (${staged.length})`, staged);
       toast.success(`Otis proposed ${staged.length} edit${staged.length === 1 ? '' : 's'} — review, then Save.`);
     }
     setPatchReviews((prev) => prev.filter((p) => p.patch_id !== patch.patch_id));
   }, [draft]);
+
   const [skippedNotice, setSkippedNotice] = useState<string | null>(null);
   const skippedTimer = useRef<number | null>(null);
   const flagSkipped = useCallback((count: number, what: string) => {
@@ -353,37 +847,59 @@ export function RecordsScreen(props: RecordsScreenProps) {
   }, []);
 
   const stageGridEdits = useCallback((label: string, edits: GridCellEdit[]) => {
+    const cols = columnByIdRef.current;
+    const versions = baseVersionsRef.current;
+    const currentRows = rowsRef.current;
+    const rowMap = new Map(currentRows.map((r) => [r.id, r]));
     const ops: RecordEdit[] = edits.map((edit) => {
-      const column = columnById.get(edit.columnId);
+      const column = cols.get(edit.columnId);
+      const existingVal = rowMap.get(edit.rowId)?.record_cells?.[edit.columnId]?.value;
       return {
         op: 'cell.set',
         op_id: `op_cell_${crypto.randomUUID().slice(0, 8)}`,
         row_ref: refOfRow(edit.rowId),
         column_id: edit.columnId,
-        value: column ? parseTextInput(column, edit.text) : edit.text,
-        base_token: baseVersions.get(`${edit.rowId}:${edit.columnId}`),
+        value: column ? parseTextInput(column, edit.text, existingVal) : edit.text,
+        base_token: versions.get(`${edit.rowId}:${edit.columnId}`),
       };
     });
     draft.stageOps(label, ops);
-  }, [draft, refOfRow, baseVersions, columnById]);
+  }, [draft.stageOps, refOfRow]);
+
+  const handleGridCellsEdited = useCallback((edits: GridCellEdit[]) => {
+    stageGridEdits(`Edit ${edits.length} ${edits.length === 1 ? 'cell' : 'cells'}`, edits);
+  }, [stageGridEdits]);
+
+  const handleGridFillRange = useCallback((edits: GridCellEdit[]) => {
+    stageGridEdits(`Fill ${edits.length} ${edits.length === 1 ? 'cell' : 'cells'}`, edits);
+  }, [stageGridEdits]);
+
+  const handleSkippedReadonly = useCallback((count: number) => {
+    flagSkipped(count, 'structured cells');
+  }, [flagSkipped]);
 
   const handleGridClear = useCallback((cells: GridCellEdit[]) => {
+    const versions = baseVersionsRef.current;
     const ops: RecordEdit[] = cells.map((edit) => ({
       op: 'cell.clear',
       op_id: `op_cell_${crypto.randomUUID().slice(0, 8)}`,
       row_ref: refOfRow(edit.rowId),
       column_id: edit.columnId,
-      base_token: baseVersions.get(`${edit.rowId}:${edit.columnId}`),
+      base_token: versions.get(`${edit.rowId}:${edit.columnId}`),
     }));
     draft.stageOps(`Clear ${cells.length} cells`, ops);
-  }, [draft, refOfRow, baseVersions]);
+  }, [draft.stageOps, refOfRow]);
 
   const listKind = listKindOf(activeServerList?.source_kind, 'custom');
 
   const handleGridPaste = useCallback((startRowIndex: number, startColumnId: string, values: string[][]) => {
+    const cols = visibleColumnsRef.current;
+    const colMap = columnByIdRef.current;
+    const versions = baseVersionsRef.current;
+    const currentFiltered = filteredRowsRef.current;
     const plan = planPaste(
-      visibleColumns,
-      filteredRows.map((r) => r.id),
+      cols,
+      currentFiltered.map((r) => r.id),
       startRowIndex,
       startColumnId,
       values,
@@ -392,13 +908,13 @@ export function RecordsScreen(props: RecordsScreenProps) {
         listKind,
         listId: activeListId,
         refOf: (rowId, isNew) => (isNew ? { kind: listKind, id: rowId } : refOfRow(rowId)),
-        baseOf: (rowId, columnId) => baseVersions.get(`${rowId}:${columnId}`),
+        baseOf: (rowId, columnId) => versions.get(`${rowId}:${columnId}`),
       },
     );
     if (plan.ops.length > 0) {
       const typedOps = plan.ops.map((op) => {
         if (op.op !== 'cell.set') return op;
-        const column = columnById.get(op.column_id);
+        const column = colMap.get(op.column_id);
         if (!column || typeof op.value !== 'string') return op;
         return { ...op, value: parseTextInput(column, op.value) };
       });
@@ -408,30 +924,78 @@ export function RecordsScreen(props: RecordsScreenProps) {
       setPasteReview({ rows: plan.reviewRows });
     }
     if (plan.skippedStructured > 0) flagSkipped(plan.skippedStructured, 'structured cells');
-  }, [visibleColumns, filteredRows, listKind, activeListId, refOfRow, baseVersions, draft, flagSkipped, columnById]);
+  }, [listKind, activeListId, refOfRow, draft.stageOps, flagSkipped]);
 
   const handleCellChange = useCallback((rowId: string, columnId: string, next: string) => {
-    const column = columnById.get(columnId);
+    const column = columnByIdRef.current.get(columnId);
     if (next === '') {
       draft.clearCell(refOfRow(rowId), columnId);
       return;
     }
-    draft.setCell(refOfRow(rowId), columnId, column ? parseTextInput(column, next) : next);
-  }, [columnById, draft, refOfRow]);
+    const existingVal = rowsRef.current.find((r) => r.id === rowId)?.record_cells?.[columnId]?.value;
+    draft.setCell(refOfRow(rowId), columnId, column ? parseTextInput(column, next, existingVal) : next);
+  }, [draft.clearCell, draft.setCell, refOfRow]);
 
   const handleCellValue = useCallback((rowId: string, columnId: string, next: RecordValue) => {
     draft.setCell(refOfRow(rowId), columnId, next);
-  }, [draft, refOfRow]);
+  }, [draft.setCell, refOfRow]);
 
   const handleAddRow = useCallback(() => {
-    const kind = listKindOf(activeServerList?.source_kind, 'custom');
+    const kind = listKindOf(activeServerListRef.current?.source_kind, 'custom');
     draft.createRow(kind);
-  }, [activeServerList?.source_kind, draft]);
+  }, [draft.createRow]);
 
   const handleDeleteRow = useCallback((rowId: string) => {
     draft.removeRow(refOfRow(rowId));
     setSelectedRowForEditor((prev) => (prev?.id === rowId ? null : prev));
-  }, [draft, refOfRow]);
+  }, [draft.removeRow, refOfRow]);
+
+  const handleOpenRow = useCallback((rowId: string) => {
+    const row = rowsRef.current.find((r) => r.id === rowId);
+    if (row) setSelectedRowForEditor(row);
+  }, []);
+
+  const handleSortColumn = useCallback((columnId: string, direction: 'asc' | 'desc') => {
+    const lid = activeListIdRef.current;
+    setSorts((prev) => ({ ...prev, [lid]: { column: columnId, dir: direction } }));
+  }, []);
+
+  const handleHideColumn = useCallback((id: string) => {
+    setHiddenColumns((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleToggleColumn = useCallback((id: string) => {
+    setHiddenColumns((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleRenameColumn = useCallback((columnId: string, label: string) => {
+    draft.updateField(columnId, label);
+  }, [draft.updateField]);
+
+  const handleRemoveColumn = useCallback((columnId: string) => {
+    draft.archiveField(columnId);
+  }, [draft.archiveField]);
+
+  const handleColumnWidth = useCallback((columnId: string, width: number) => {
+    setColumnWidths((prev) => ({ ...prev, [columnId]: width }));
+  }, []);
+
+  const handleColumnOrder = useCallback((order: string[]) => {
+    setColumnOrder(order);
+  }, []);
+
+  const handleSelectionChange = useCallback((ids: string[]) => {
+    setSelectedIds(ids);
+  }, []);
 
   const handleAddColumn = useCallback((label: string, type: RecordFieldType) => {
     const fieldId = draft.createField(label, type);
@@ -454,7 +1018,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
       if (fillOps.length > 0) draft.stageOps(`Fill new column ${label}`, fillOps);
       setPasteReview(null);
     }
-  }, [draft, refOfRow, pasteReview]);
+  }, [draft.createField, draft.stageOps, refOfRow, pasteReview]);
 
   const handleCreateList = useCallback((name: string) => {
     // Stage the creation manifest under the destination scope before
@@ -491,6 +1055,27 @@ export function RecordsScreen(props: RecordsScreenProps) {
     setExtraCursor(undefined);
   }, [queryClient, props.userId, props.workspaceId]);
 
+  const refreshQuietly = useCallback(() => {
+    void queryClient.invalidateQueries({
+      queryKey: ['otis', props.userId, props.workspaceId, 'records'],
+      refetchType: 'active',
+    });
+  }, [queryClient, props.userId, props.workspaceId]);
+
+  const applyCachePatch = useCallback((patch: RecordsPatchPayload) => {
+    const withMembers: RecordsPatchPayload = patch.members ? patch : { ...patch, members: membersRef.current };
+    queryClient.setQueriesData<RecordsResponse>(
+      { queryKey: ['otis', props.userId, props.workspaceId, 'records'] },
+      (old) => patchRecordsResponseData(old, withMembers),
+    );
+    setExtraRows((prev) => (prev.length > 0 ? patchRowsWithValues(prev, withMembers) : prev));
+  }, [queryClient, props.userId, props.workspaceId]);
+
+  const scheduleSavedBannerClear = useCallback(() => {
+    if (savedMessageTimerRef.current !== null) window.clearTimeout(savedMessageTimerRef.current);
+    savedMessageTimerRef.current = window.setTimeout(() => setSavedMessage(null), 4000);
+  }, []);
+
   const handleSave = useCallback(async (manifestOverride?: SaveManifest) => {
     // Fence every async continuation to the scope captured here through
     // current refs: a list, workspace, account, or draft switch mid-flight
@@ -503,20 +1088,61 @@ export function RecordsScreen(props: RecordsScreenProps) {
       scopeRef.current.workspaceId === saveScope.workspaceId &&
       scopeRef.current.listId === saveScope.listId &&
       scopeRef.current.draftId === saveScope.draftId;
-    const sendChunk = async (manifest: SaveManifest) => api.saveRecords(saveScope.workspaceId, {
-      schema_version: 1,
-      save_id: manifest.saveId,
-      action_id: manifest.actionId,
-      chunk_index: manifest.chunkIndex,
-      chunk_count: manifest.chunkCount,
-      list_id: manifest.listId,
-      operations: manifest.operations,
-    });
-    const applyConflict = (opId: string | null, message: string, currentValue?: import('@otis/contracts').RecordValue, currentToken?: string) => {
-      if (!live()) return;
-      draft.setConflict({ opId, message, currentValue, currentToken });
-      invalidateRecords();
+    const recordOwnSaveId = (id: string) => {
+      const next = [...ownSaveIdsRef.current.slice(-49), id];
+      ownSaveIdsRef.current = next;
     };
+    const sendChunk = async (manifest: SaveManifest) => {
+      recordOwnSaveId(manifest.saveId);
+      return api.saveRecords(saveScope.workspaceId, {
+        schema_version: 1,
+        save_id: manifest.saveId,
+        action_id: manifest.actionId,
+        chunk_index: manifest.chunkIndex,
+        chunk_count: manifest.chunkCount,
+        list_id: manifest.listId,
+        operations: manifest.operations,
+      });
+    };
+    const applyConflict = (
+      opId: string | null,
+      message: string,
+      operationsSource: RecordEdit[],
+      details?: {
+        columnId?: string;
+        rowRef?: RecordRef;
+        currentValue?: RecordValue;
+        currentDisplay?: string;
+        currentToken?: string;
+        updatedAt?: string;
+      },
+    ) => {
+      if (!live()) return;
+      const op = opId ? operationsSource.find((o) => o.op_id === opId) : undefined;
+      const yourValue = op?.op === 'cell.set' ? op.value : op?.op === 'cell.clear' ? null : undefined;
+      draft.setConflict({
+        opId,
+        message,
+        columnId: details?.columnId ?? (op && 'column_id' in op ? op.column_id : undefined),
+        rowRef: details?.rowRef ?? (op && 'row_ref' in op ? op.row_ref : undefined),
+        yourValue,
+        currentValue: details?.currentValue,
+        currentDisplay: details?.currentDisplay,
+        currentToken: details?.currentToken,
+        updatedAt: details?.updatedAt,
+      });
+      // Refresh non-conflicted cells in the background without losing dirty edits.
+      refreshQuietly();
+    };
+    const needsBackgroundReload = (operations: RecordEdit[], status: string): boolean => {
+      if (status === 'already_applied') return true;
+      const hasCalcCol = draft.columns.some((c) => c.type === 'calculation');
+      if (hasCalcCol) return true;
+      return operations.some((op) =>
+        op.op === 'row.restore' || op.op === 'field.restore' || op.op === 'item.edit' || op.op === 'calculation.define',
+      );
+    };
+
     if (manifestOverride) {
       setSavedMessage(null);
       try {
@@ -524,16 +1150,43 @@ export function RecordsScreen(props: RecordsScreenProps) {
         if (!live()) return;
         if (res.status === 'applied' || res.status === 'already_applied') {
           draft.ackSave(manifestOverride, res);
-          invalidateRecords();
+          applyCachePatch({
+            listId: manifestOverride.listId,
+            committedRevision: res.committed_revision,
+            operations: manifestOverride.operations,
+            affectedValues: res.affected_values,
+            idMappings: res.id_mappings,
+          });
+          lastSyncAtRef.current = Date.now();
+          if (needsBackgroundReload(manifestOverride.operations, res.status)) {
+            refreshQuietly();
+          }
           const count = res.affected_count ?? manifestOverride.operations.length;
           setSavedMessage(count === 0 ? 'Already saved. No changes to apply.' : `Saved ${count} change${count === 1 ? '' : 's'} to workspace memory.`);
-          window.setTimeout(() => setSavedMessage(null), 4000);
+          scheduleSavedBannerClear();
         } else if (res.status === 'conflict') {
-          const first = res.conflicts?.[0];
+          const first = res.conflicts?.[0] as {
+            op_id?: string;
+            message?: string;
+            column_id?: string;
+            target_ref?: RecordRef;
+            current_value?: RecordValue;
+            current_display?: string;
+            current_token?: string;
+            updated_at?: string;
+          } | undefined;
           applyConflict(
             first?.op_id ?? null,
             first?.message ?? 'Another edit landed first. Review both values, then keep yours or take the saved one.',
-            first?.current_value,
+            manifestOverride.operations,
+            {
+              columnId: first?.column_id,
+              rowRef: first?.target_ref,
+              currentValue: first?.current_value,
+              currentDisplay: first?.current_display,
+              currentToken: first?.current_token,
+              updatedAt: first?.updated_at,
+            },
           );
         } else {
           draft.failSave(manifestOverride, 'The save was rejected and nothing changed. Your draft is intact.', false);
@@ -542,13 +1195,41 @@ export function RecordsScreen(props: RecordsScreenProps) {
         if (!live()) return;
         if (err instanceof ApiError) {
           if (err.status === 409) {
-            const raw = err.details as { conflict?: { op_id?: string; reason?: string; current_token?: string }; op_id?: string; current_token?: string } | undefined;
-            const conflict = raw && typeof raw === 'object' && 'conflict' in raw ? raw.conflict : raw;
+            const raw = err.details as {
+              conflict?: {
+                op_id?: string;
+                target_ref?: RecordRef;
+                column_id?: string;
+                reason?: string;
+                current_token?: string;
+                current_value?: RecordValue;
+                current_display?: string;
+                updated_at?: string;
+              };
+              op_id?: string;
+              target_ref?: RecordRef;
+              column_id?: string;
+              reason?: string;
+              current_token?: string;
+              current_value?: RecordValue;
+              current_display?: string;
+              updated_at?: string;
+            } | undefined;
+            const conflict = raw && typeof raw === 'object' && 'conflict' in raw && raw.conflict && typeof raw.conflict === 'object'
+              ? raw.conflict
+              : raw;
             applyConflict(
               conflict && typeof conflict.op_id === 'string' ? conflict.op_id : null,
-              err.message,
-              undefined,
-              conflict && typeof conflict.current_token === 'string' ? conflict.current_token : undefined,
+              (conflict && typeof conflict.reason === 'string' && conflict.reason) || err.message,
+              manifestOverride.operations,
+              {
+                columnId: conflict?.column_id,
+                rowRef: conflict?.target_ref,
+                currentValue: conflict?.current_value,
+                currentDisplay: conflict?.current_display,
+                currentToken: conflict?.current_token,
+                updatedAt: conflict?.updated_at,
+              },
             );
           } else if (err.status >= 500 || err.code === 'service_unavailable') {
             draft.failSave(
@@ -574,6 +1255,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
     setSavedMessage(null);
     const saveId = `save_${crypto.randomUUID()}`;
     let savedCount = 0;
+    let shouldReload = false;
     for (let index = 0; index < chunks.length; index++) {
       const manifest = draft.beginSave({
         operations: chunks[index]!,
@@ -587,6 +1269,17 @@ export function RecordsScreen(props: RecordsScreenProps) {
         if (!live()) return;
         if (res.status === 'applied' || res.status === 'already_applied') {
           draft.ackSave(manifest, res);
+          applyCachePatch({
+            listId: manifest.listId,
+            committedRevision: res.committed_revision,
+            operations: manifest.operations,
+            affectedValues: res.affected_values,
+            idMappings: res.id_mappings,
+          });
+          lastSyncAtRef.current = Date.now();
+          if (needsBackgroundReload(manifest.operations, res.status)) {
+            shouldReload = true;
+          }
           // Carry authoritative IDs and versions into not-yet-submitted
           // chunks before freezing their requests: later chunks may address
           // rows this chunk just created.
@@ -595,14 +1288,30 @@ export function RecordsScreen(props: RecordsScreenProps) {
           continue;
         }
         if (res.status === 'conflict') {
-          const first = res.conflicts?.[0];
+          const first = res.conflicts?.[0] as {
+            op_id?: string;
+            message?: string;
+            column_id?: string;
+            target_ref?: RecordRef;
+            current_value?: RecordValue;
+            current_display?: string;
+            current_token?: string;
+            updated_at?: string;
+          } | undefined;
           applyConflict(
             first?.op_id ?? null,
             first?.message ?? 'Another edit landed first. Review both values, then keep yours or take the saved one.',
-            first?.current_value,
+            manifest.operations,
+            {
+              columnId: first?.column_id,
+              rowRef: first?.target_ref,
+              currentValue: first?.current_value,
+              currentDisplay: first?.current_display,
+              currentToken: first?.current_token,
+              updatedAt: first?.updated_at,
+            },
           );
           if (savedCount > 0) setSavedMessage(`${savedCount} saved · ${draft.ops.length} pending. Review the conflict, then Save again.`);
-          invalidateRecords();
           return;
         }
         draft.failSave(
@@ -617,13 +1326,41 @@ export function RecordsScreen(props: RecordsScreenProps) {
         if (!live()) return;
         if (err instanceof ApiError) {
           if (err.status === 409) {
-            const raw = err.details as { conflict?: { op_id?: string; reason?: string; current_token?: string }; op_id?: string; current_token?: string } | undefined;
-            const conflict = raw && typeof raw === 'object' && 'conflict' in raw ? raw.conflict : raw;
+            const raw = err.details as {
+              conflict?: {
+                op_id?: string;
+                target_ref?: RecordRef;
+                column_id?: string;
+                reason?: string;
+                current_token?: string;
+                current_value?: RecordValue;
+                current_display?: string;
+                updated_at?: string;
+              };
+              op_id?: string;
+              target_ref?: RecordRef;
+              column_id?: string;
+              reason?: string;
+              current_token?: string;
+              current_value?: RecordValue;
+              current_display?: string;
+              updated_at?: string;
+            } | undefined;
+            const conflict = raw && typeof raw === 'object' && 'conflict' in raw && raw.conflict && typeof raw.conflict === 'object'
+              ? raw.conflict
+              : raw;
             applyConflict(
               conflict && typeof conflict.op_id === 'string' ? conflict.op_id : null,
-              err.message,
-              undefined,
-              conflict && typeof conflict.current_token === 'string' ? conflict.current_token : undefined,
+              (conflict && typeof conflict.reason === 'string' && conflict.reason) || err.message,
+              manifest.operations,
+              {
+                columnId: conflict?.column_id,
+                rowRef: conflict?.target_ref,
+                currentValue: conflict?.current_value,
+                currentDisplay: conflict?.current_display,
+                currentToken: conflict?.current_token,
+                updatedAt: conflict?.updated_at,
+              },
             );
             if (savedCount > 0) setSavedMessage(`${savedCount} saved · ${draft.ops.length} pending. Review the conflict, then Save again.`);
             return;
@@ -657,10 +1394,20 @@ export function RecordsScreen(props: RecordsScreenProps) {
         return;
       }
     }
-    invalidateRecords();
+    if (shouldReload) refreshQuietly();
     setSavedMessage(savedCount === 0 ? 'Already saved. No changes to apply.' : `Saved ${savedCount} change${savedCount === 1 ? '' : 's'} to workspace memory.`);
-    window.setTimeout(() => setSavedMessage(null), 4000);
-  }, [draft, props.workspaceId, activeListId, invalidateRecords]);
+    scheduleSavedBannerClear();
+  }, [draft, props.workspaceId, activeListId, applyCachePatch, refreshQuietly, scheduleSavedBannerClear]);
+
+  // Optional Auto-save: disabled by default so manual Save/Undo/Discard contract stays intact.
+  useEffect(() => {
+    if (!autoSave) return;
+    if (draft.dirtyCount === 0 || draft.saveStatus.status !== 'clean') return;
+    const timer = window.setTimeout(() => {
+      void handleSave();
+    }, AUTO_SAVE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [autoSave, draft.dirtyCount, draft.generation, draft.saveStatus.status, handleSave]);
 
   const handleRetryUnknown = useCallback(() => {
     const status = draft.saveStatus;
@@ -676,8 +1423,9 @@ export function RecordsScreen(props: RecordsScreenProps) {
     try {
       const page = await api.getRecords(props.workspaceId, {
         list_id: activeListId,
-        search: search || undefined,
-        sort: { column_id: sort.column, direction: sort.dir },
+        search: serverSearch || undefined,
+        status: serverStatusFilter ?? undefined,
+        sort: { column_id: serverSort.column, direction: serverSort.dir },
         cursor,
         limit: PAGE_LIMIT,
       }, undefined);
@@ -696,7 +1444,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
     } finally {
       setLoadingMore(false);
     }
-  }, [extraCursor, activeServerList?.next_cursor, loadingMore, props.workspaceId, activeListId, search, sort, activeListId]);
+  }, [extraCursor, activeServerList?.next_cursor, loadingMore, props.workspaceId, activeListId, serverSearch, serverStatusFilter, serverSort]);
 
   const loadMoreRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -711,10 +1459,12 @@ export function RecordsScreen(props: RecordsScreenProps) {
   }, [handleLoadMore, filteredRows.length]);
 
   const handleCopySelection = useCallback(async () => {
-    const selected = filteredRows.filter((r) => selectedIds.includes(r.id));
+    const ids = selectedIdsRef.current;
+    const selected = filteredRowsRef.current.filter((r) => ids.includes(r.id));
     if (selected.length === 0) return;
-    const header = visibleColumns.map((c) => c.name).join('\t');
-    const lines = selected.map((row) => visibleColumns.map((c) => String(row.cells[c.id] ?? '')).join('\t'));
+    const cols = visibleColumnsRef.current;
+    const header = cols.map((c) => c.name).join('\t');
+    const lines = selected.map((row) => cols.map((c) => String(row.cells[c.id] ?? '')).join('\t'));
     const tsv = [header, ...lines].join('\n');
     setCopying(true);
     try {
@@ -726,15 +1476,17 @@ export function RecordsScreen(props: RecordsScreenProps) {
       setCopying(false);
       window.setTimeout(() => setCopyFeedback(null), 2500);
     }
-  }, [filteredRows, selectedIds, visibleColumns]);
+  }, []);
 
   const handleRemoveSelection = useCallback(() => {
-    for (const id of selectedIds) {
-      const row = filteredRows.find((r) => r.id === id);
-      if (row) draft.removeRow(row.ref ?? { kind: listKindOf(activeServerList?.source_kind, 'custom'), id });
+    const ids = selectedIdsRef.current;
+    const fallbackKind = listKindOf(activeServerListRef.current?.source_kind, 'custom');
+    for (const id of ids) {
+      const row = filteredRowsRef.current.find((r) => r.id === id);
+      if (row) draft.removeRow(row.ref ?? { kind: fallbackKind, id });
     }
     setSelectedIds([]);
-  }, [selectedIds, filteredRows, draft, activeServerList?.source_kind]);
+  }, [draft.removeRow]);
 
   const handleRestoreVersion = useCallback(async (historyId: string) => {
     if (undoingId) return;
@@ -776,6 +1528,8 @@ export function RecordsScreen(props: RecordsScreenProps) {
   const draftRef = useRef(draft);
   const saveRef = useRef(handleSave);
   const activeListIdRef = useRef(activeListId);
+  const membersRef = useRef(props.members);
+  membersRef.current = props.members;
   // The fence scope commits during render, not in a passive effect: an old
   // request continuation settling between commit and effect would otherwise
   // still observe the previous screen as live. The assignment is idempotent.
@@ -786,6 +1540,139 @@ export function RecordsScreen(props: RecordsScreenProps) {
     saveRef.current = handleSave;
     activeListIdRef.current = activeListId;
   });
+
+  // Zero-polling live multi-user sync via workspace SSE + visibilitychange catch-up.
+  useEffect(() => {
+    if (typeof globalThis.EventSource === 'undefined') {
+      setLiveStatus('closed');
+      return;
+    }
+    let closed = false;
+    let source: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      setLiveStatus('connecting');
+      const es = new globalThis.EventSource(api.recordsStreamUrl(props.workspaceId), { withCredentials: true });
+      source = es;
+
+      es.addEventListener('open', () => {
+        if (!closed) setLiveStatus('live');
+      });
+      es.addEventListener('ready', () => {
+        if (!closed) {
+          setLiveStatus('live');
+          lastSyncAtRef.current = Date.now();
+        }
+      });
+      es.addEventListener('heartbeat', () => {
+        if (!closed) setLiveStatus('live');
+      });
+      es.addEventListener('records_changed', (ev) => {
+        if (closed) return;
+        setLiveStatus('live');
+        lastSyncAtRef.current = Date.now();
+        try {
+          const payload = JSON.parse((ev as MessageEvent<string>).data) as RecordsStreamChangeEvent;
+          if (payload.save_id && ownSaveIdsRef.current.includes(payload.save_id)) {
+            if (typeof payload.revision === 'number') {
+              applyCachePatch({ committedRevision: payload.revision });
+            }
+            return;
+          }
+          if (payload.affected_values && payload.affected_values.length > 0) {
+            applyCachePatch({
+              listId: payload.target_list_ids?.[0],
+              targetListIds: payload.target_list_ids,
+              committedRevision: payload.revision,
+              affectedValues: payload.affected_values,
+            });
+            const dirtyKeys = new Set<string>();
+            for (const op of draftRef.current.ops) {
+              if (op.op === 'cell.set' || op.op === 'cell.clear') {
+                dirtyKeys.add(`${op.row_ref.id}:${op.column_id}`);
+              }
+            }
+            const actorName = (payload.source === 'agent' || payload.source === 'workspace_mutation') && !payload.actor_user_id
+              ? 'Otis'
+              : (payload.actor_user_id ? membersRef.current[payload.actor_user_id] ?? 'Teammate' : 'Teammate');
+            const nowMs = Date.now();
+            const additions: Record<string, { rowId: string; columnId: string; actorName?: string; timestamp: number }> = {};
+            for (const av of payload.affected_values) {
+              const rowId = av.row_ref.id;
+              const key = `${rowId}:${av.column_id}`;
+              if (!dirtyKeys.has(key)) {
+                additions[key] = { rowId, columnId: av.column_id, actorName, timestamp: nowMs };
+              }
+            }
+            if (Object.keys(additions).length > 0) {
+              setRecentPeerCells((prev) => ({ ...prev, ...additions }));
+              if (peerClearTimerRef.current !== null) window.clearTimeout(peerClearTimerRef.current);
+              peerClearTimerRef.current = window.setTimeout(() => {
+                const cutoff = Date.now() - PEER_HIGHLIGHT_MS;
+                setRecentPeerCells((prev) => {
+                  const next: typeof prev = {};
+                  for (const [k, v] of Object.entries(prev)) {
+                    if (v.timestamp > cutoff) next[k] = v;
+                  }
+                  return next;
+                });
+              }, PEER_HIGHLIGHT_MS + 50);
+            }
+          }
+          if (payload.requires_refresh || !payload.affected_values || payload.affected_values.length === 0) {
+            refreshQuietly();
+          }
+        } catch {
+          // Malformed SSE frame: ignore and let next event or catch-up handle it.
+        }
+      });
+      es.addEventListener('membership_revoked', () => {
+        if (closed) return;
+        setLiveStatus('closed');
+        es.close();
+      });
+      es.addEventListener('resync_required', () => {
+        if (closed) return;
+        setLiveStatus('resyncing');
+        refreshQuietly();
+      });
+      es.addEventListener('error', () => {
+        if (closed) return;
+        setLiveStatus('resyncing');
+        if (es.readyState === globalThis.EventSource.CLOSED) {
+          es.close();
+          if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+          reconnectTimer = window.setTimeout(() => {
+            if (!closed) {
+              refreshQuietly();
+              connect();
+            }
+          }, 3000);
+        }
+      });
+    };
+
+    connect();
+
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (Date.now() - lastSyncAtRef.current > 5000) {
+        lastSyncAtRef.current = Date.now();
+        refreshQuietly();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      closed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      source?.close();
+    };
+  }, [props.workspaceId, applyCachePatch, refreshQuietly]);
+
   useEffect(() => {
     const region = gridRegionRef.current;
     if (!region) return;
@@ -947,6 +1834,76 @@ export function RecordsScreen(props: RecordsScreenProps) {
   const activeList = activeServerList;
   const listTotal = activeList?.total_rows ?? null;
 
+  const conflictComparison = useMemo<RecordConflictComparison | null>(() => {
+    if (saveStatus.status !== 'conflict') return null;
+    const info = saveStatus.info;
+    const matchingOp = info.opId ? draft.ops.find((op) => op.op_id === info.opId) : undefined;
+    const columnId = info.columnId ?? (matchingOp && 'column_id' in matchingOp ? matchingOp.column_id : undefined);
+    const rowId = info.rowRef?.id ?? (matchingOp && 'row_ref' in matchingOp ? matchingOp.row_ref.id : undefined);
+    const row = rowId ? base.rows.find((r) => r.id === rowId) ?? draft.rows.find((r) => r.id === rowId) : undefined;
+    const primaryColId = draft.columns[0]?.id ?? 'name';
+    const rowLabel = row ? (row.cells[primaryColId] || row.id) : rowId;
+    const col = columnId ? columnById.get(columnId) : undefined;
+    const columnName = col?.name ?? columnId;
+    const yourRaw = info.yourValue !== undefined
+      ? info.yourValue
+      : matchingOp?.op === 'cell.set'
+        ? matchingOp.value
+        : matchingOp?.op === 'cell.clear'
+          ? null
+          : undefined;
+    const yoursRawText = yourRaw !== undefined ? displayValue(yourRaw) : '';
+    const yours = (columnId === 'assignee' || columnId === 'assignee_user_id') && yoursRawText && props.members[yoursRawText]
+      ? props.members[yoursRawText]!
+      : yoursRawText;
+    const savedRawText = info.currentDisplay
+      ?? (info.currentValue !== undefined
+        ? displayValue(info.currentValue)
+        : (row && columnId ? row.cells[columnId] ?? '' : ''));
+    const saved = (columnId === 'assignee' || columnId === 'assignee_user_id') && savedRawText && props.members[savedRawText]
+      ? props.members[savedRawText]!
+      : savedRawText;
+    if (!yours && !saved && !columnName && !rowLabel) return null;
+    return {
+      opId: info.opId,
+      columnId,
+      columnName,
+      rowLabel,
+      yours: yours || '(empty)',
+      saved: saved || '(empty)',
+      updatedAt: info.updatedAt,
+    };
+  }, [saveStatus, draft.ops, draft.columns, draft.rows, base.rows, columnById, props.members]);
+
+  const resolvedEditorRow = useMemo(() => {
+    if (!selectedRowForEditor) return null;
+    return draft.rows.find((r) => r.id === selectedRowForEditor.id) ?? selectedRowForEditor;
+  }, [selectedRowForEditor, draft.rows]);
+
+  const handleToggleAutoSave = useCallback((next: boolean) => {
+    setAutoSave(next);
+  }, []);
+
+  const handleOpenHistory = useCallback(() => {
+    setIsHistoryOpen(true);
+    refreshQuietly();
+  }, [refreshQuietly]);
+
+  const handleSelectList = useCallback((id: string) => {
+    setActiveListId(id);
+    props.onNavigateToList?.(props.workspaceId, id);
+  }, [props.onNavigateToList, props.workspaceId]);
+
+  const handleToggleViewMode = useCallback(() => {
+    setViewMode((prev) => (prev === 'grid' ? 'cards' : 'grid'));
+  }, []);
+
+  useEffect(() => () => {
+    if (savedMessageTimerRef.current !== null) window.clearTimeout(savedMessageTimerRef.current);
+    if (peerClearTimerRef.current !== null) window.clearTimeout(peerClearTimerRef.current);
+    if (skippedTimer.current !== null) window.clearTimeout(skippedTimer.current);
+  }, []);
+
   // Frozen records target for assistant turns composed beside the grid.
   // Called once per send: the target, selection, and delta travel with the
   // accepted input and never shift under navigation, retry, or later saves.
@@ -962,11 +1919,11 @@ export function RecordsScreen(props: RecordsScreenProps) {
       selectedRows: selectedRefs,
       visibleRows: filteredRows.map((row) => row.ref ?? { kind: listKindOf(activeServerList?.source_kind, 'custom'), id: row.id }),
       columnIds: visibleColumns.map((c) => c.id),
-      search,
+      search: effectiveSearch,
       sort: { column_id: sort.column, direction: sort.dir },
       operations: draft.ops,
     });
-  }, [selectedIds, draft, filteredRows, visibleColumns, activeListId, activeServerList?.source_kind, search, sort]);
+  }, [selectedIds, draft, filteredRows, visibleColumns, activeListId, activeServerList?.source_kind, effectiveSearch, sort]);
 
   return (
     <div className="otis-shell h-dvh bg-background text-foreground flex">
@@ -999,10 +1956,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
                 {allLists.map((list) => (
                   <DropdownMenuItem
                     key={list.id}
-                    onSelect={() => {
-                      setActiveListId(list.id);
-                      props.onNavigateToList?.(props.workspaceId, list.id);
-                    }}
+                    onSelect={() => handleSelectList(list.id)}
                     className={list.id === activeListId ? 'bg-accent' : ''}
                   >
                     <span className="flex-1 font-medium">{list.name}</span>
@@ -1040,29 +1994,21 @@ export function RecordsScreen(props: RecordsScreenProps) {
         <RecordsControlBar
           lists={allLists}
           activeListId={activeListId}
-          onSelectList={(id) => {
-            setActiveListId(id);
-            props.onNavigateToList?.(props.workspaceId, id);
-          }}
+          onSelectList={handleSelectList}
           onOpenNewList={() => setIsAddListOpen(true)}
           searchQuery={searchInput}
           onSearchChange={setSearchInput}
-          searching={searchInput.trim() !== search}
+          searching={!isCompleteLocal && searchInput.trim() !== serverSearch}
           statusFilter={statusFilter}
           onStatusFilterChange={setStatusFilter}
           sort={sort}
-          sortOptions={SORT_OPTIONS[activeListId] ?? SORT_OPTIONS['leads']!}
-          onSortChange={(column, dir) => setSorts((prev) => ({ ...prev, [activeListId]: { column, dir } }))}
+          sortOptions={sortOptions}
+          onSortChange={handleSortColumn}
           viewMode={viewMode}
-          onToggleViewMode={() => setViewMode((prev) => (prev === 'grid' ? 'cards' : 'grid'))}
+          onToggleViewMode={handleToggleViewMode}
           columns={draft.columns}
           hiddenColumns={hiddenColumns}
-          onToggleColumn={(id) => setHiddenColumns((prev) => {
-            const next = new Set(prev);
-            if (next.has(id)) next.delete(id);
-            else next.add(id);
-            return next;
-          })}
+          onToggleColumn={handleToggleColumn}
           onOpenAddColumn={() => setIsAddColumnOpen(true)}
           onAddRow={handleAddRow}
           selectionCount={selectedIds.length}
@@ -1071,10 +2017,13 @@ export function RecordsScreen(props: RecordsScreenProps) {
           onClearSelection={() => setSelectedIds([])}
           copying={copying}
           copyFeedback={copyFeedback}
-          onOpenHistory={() => setIsHistoryOpen(true)}
+          onOpenHistory={handleOpenHistory}
           onOpenDuplicates={() => setIsDuplicatesOpen(true)}
-          onRefresh={() => invalidateRecords()}
+          onRefresh={invalidateRecords}
           isRefreshing={recordsQuery.isFetching}
+          autoSave={autoSave}
+          onToggleAutoSave={handleToggleAutoSave}
+          liveStatus={typeof globalThis.EventSource !== 'undefined' ? liveStatus : undefined}
         />
 
         <RecordsEditBar
@@ -1087,6 +2036,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
           onSave={() => void handleSave()}
           saving={saveStatus.status === 'saving'}
           conflictMessage={saveStatus.status === 'conflict' ? saveStatus.info.message : null}
+          conflictComparison={conflictComparison}
           onKeepMine={() => draft.clearConflict('keep-mine')}
           onUseSaved={() => draft.clearConflict('use-saved')}
           unknownOutcome={saveStatus.status === 'unknown' ? saveStatus.message : null}
@@ -1158,74 +2108,59 @@ export function RecordsScreen(props: RecordsScreenProps) {
                     </p>
                   </div>
                 )}
-                {viewMode === 'grid' && canUseCanvasGrid() ? (
+                {viewMode === 'grid' ? (
                   <GridErrorBoundary
                     fallback={
                       <RecordsTable
                         columns={visibleColumns}
-                        rows={[...pinnedRows, ...filteredRows]}
+                        rows={displayRows}
                         dirtyCells={dirtyCells}
                         onCellChange={handleCellChange}
                         onDeleteRow={handleDeleteRow}
-                        onSortColumn={(columnId, direction) => setSorts((prev) => ({ ...prev, [activeListId]: { column: columnId, dir: direction } }))}
-                        onHideColumn={(id) => setHiddenColumns((prev) => new Set(prev).add(id))}
-                        onSelectRow={(rowId) => {
-                          const row = draft.rows.find((r) => r.id === rowId);
-                          if (row) setSelectedRowForEditor(row);
-                        }}
-                        onSelectionChange={setSelectedIds}
+                        onSortColumn={handleSortColumn}
+                        onHideColumn={handleHideColumn}
+                        onSelectRow={handleOpenRow}
+                        onSelectionChange={handleSelectionChange}
                       />
                     }
                   >
                     <Suspense fallback={<div role="status" className="p-4 text-xs text-subtle">Loading spreadsheet…</div>}>
                       <RecordsGridLazy
                         columns={visibleColumns}
-                        rows={[...pinnedRows, ...filteredRows]}
-                        onCellsEdited={(edits) => stageGridEdits(`Edit ${edits.length} cells`, edits)}
+                        rows={displayRows}
+                        dirtyCells={dirtyCells}
+                        recentPeerCells={recentPeerCells}
+                        sort={sort}
+                        members={props.members}
+                        totalRows={listTotal}
+                        hasMore={hasNextPage}
+                        onLoadMore={handleLoadMore}
+                        loadingMore={loadingMore}
+                        onCellsEdited={handleGridCellsEdited}
+                        onCellValue={handleCellValue}
                         onCellsCleared={handleGridClear}
-                        onSkippedReadonly={(count) => flagSkipped(count, 'structured cells')}
+                        onSkippedReadonly={handleSkippedReadonly}
                         onPasteAt={handleGridPaste}
-                        onFillRange={(edits) => stageGridEdits(`Fill ${edits.length} cells`, edits)}
+                        onFillRange={handleGridFillRange}
                         onAppendRow={handleAddRow}
-                        onOpenRow={(rowId) => {
-                          const row = draft.rows.find((r) => r.id === rowId);
-                          if (row) setSelectedRowForEditor(row);
-                        }}
-                        onSortColumn={(columnId, direction) => setSorts((prev) => ({ ...prev, [activeListId]: { column: columnId, dir: direction } }))}
-                        onHideColumn={(id) => setHiddenColumns((prev) => new Set(prev).add(id))}
-                        onRenameColumn={(columnId, label) => draft.updateField(columnId, label)}
-                        onRemoveColumn={(columnId) => draft.archiveField(columnId)}
-                        onSelectionChange={setSelectedIds}
-                        onColumnWidth={(columnId, width) => setColumnWidths((prev) => ({ ...prev, [columnId]: width }))}
-                        onColumnOrder={(order) => setColumnOrder(order)}
+                        onOpenRow={handleOpenRow}
+                        onSortColumn={handleSortColumn}
+                        onHideColumn={handleHideColumn}
+                        onRenameColumn={handleRenameColumn}
+                        onRemoveColumn={handleRemoveColumn}
+                        onSelectionChange={handleSelectionChange}
+                        onColumnWidth={handleColumnWidth}
+                        onColumnOrder={handleColumnOrder}
                         columnWidths={columnWidths}
                       />
                     </Suspense>
                   </GridErrorBoundary>
-                ) : viewMode === 'grid' ? (
-                  <RecordsTable
-                    columns={visibleColumns}
-                    rows={[...pinnedRows, ...filteredRows]}
-                    dirtyCells={dirtyCells}
-                    onCellChange={handleCellChange}
-                    onDeleteRow={handleDeleteRow}
-                    onSortColumn={(columnId, direction) => setSorts((prev) => ({ ...prev, [activeListId]: { column: columnId, dir: direction } }))}
-                    onHideColumn={(id) => setHiddenColumns((prev) => new Set(prev).add(id))}
-                    onSelectRow={(rowId) => {
-                      const row = draft.rows.find((r) => r.id === rowId);
-                      if (row) setSelectedRowForEditor(row);
-                    }}
-                    onSelectionChange={setSelectedIds}
-                  />
                 ) : (
                   <RecordRowList
-                    rows={[...pinnedRows, ...filteredRows]}
+                    rows={displayRows}
                     columns={visibleColumns}
                     dirtyCells={dirtyCells}
-                    onSelectRow={(rowId) => {
-                      const row = draft.rows.find((r) => r.id === rowId);
-                      if (row) setSelectedRowForEditor(row);
-                    }}
+                    onSelectRow={handleOpenRow}
                     onAddRow={handleAddRow}
                   />
                 )}
@@ -1242,7 +2177,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
               <AskOtisPane
                 list={activeList}
                 dirtyCount={draft.dirtyCount}
-                focusedRow={selectedRowForEditor}
+                focusedRow={resolvedEditorRow}
                 onClose={() => setIsAskOtisOpen(false)}
                 recordsContextProvider={recordsContextProvider}
                 workspaceId={props.workspaceId}
@@ -1266,10 +2201,11 @@ export function RecordsScreen(props: RecordsScreenProps) {
         workspaceId={props.workspaceId}
         userId={props.userId}
         onOpenChat={(id) => props.onNavigate(props.workspaceId, id)}
-        open={Boolean(selectedRowForEditor)}
-        row={selectedRowForEditor}
+        open={Boolean(resolvedEditorRow)}
+        row={resolvedEditorRow}
         columns={visibleColumns}
         dirtyCells={dirtyCells}
+        members={props.members}
         onClose={() => setSelectedRowForEditor(null)}
         onCellChange={handleCellChange}
         onCellValue={handleCellValue}

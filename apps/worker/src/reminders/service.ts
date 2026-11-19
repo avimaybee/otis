@@ -289,6 +289,7 @@ async function deliverReminder(
   reminder: ReminderRow,
   nowIso: string,
   telegramInstallationId: string,
+  onActivityCommitted?: (workspaceId: string, chatId: string) => Promise<void> | void,
 ): Promise<'delivered' | 'failed' | 'cancelled'> {
   const chatId = await resolveDeliveryChat(db, reminder, nowIso);
   const messageId = `msg_rem_${reminder.id}`;
@@ -379,6 +380,11 @@ async function deliverReminder(
     statements.push(db.prepare('DELETE FROM ledger_guards WHERE id = ?').bind(guardId));
     try {
       await db.batch(statements);
+      try {
+        await onActivityCommitted?.(reminder.workspace_id, chatId);
+      } catch {
+        // Best-effort live SSE catch-up hint; durable activity is already committed.
+      }
     } catch (err) {
       // A concurrent sweep won the deterministic ids: the payload exists,
       // so fall through to the sent marker instead of failing. Anything
@@ -421,7 +427,11 @@ async function isSent(db: D1Database, reminderId: string): Promise<boolean> {
 export async function processDueReminders(
   db: D1Database,
   nowIso: string,
-  opts?: { limit?: number; telegramInstallationId?: string },
+  opts?: {
+    limit?: number;
+    telegramInstallationId?: string;
+    onActivityCommitted?: (workspaceId: string, chatId: string) => Promise<void> | void;
+  },
 ): Promise<DueRemindersResult> {
   const result: DueRemindersResult = { delivered: 0, cancelled: 0, failed: 0 };
   if (Number.isNaN(Date.parse(nowIso))) throw new Error(`Invalid now instant: ${nowIso}.`);
@@ -453,7 +463,13 @@ export async function processDueReminders(
       // payload ids (a concurrent persist collides on PK and collapses into
       // the sent marker) and the conditional sent mark below — exactly one
       // message ever persists per reminder.
-      const outcome = await deliverReminder(db, reminder, nowIso, installationId);
+      const outcome = await deliverReminder(
+        db,
+        reminder,
+        nowIso,
+        installationId,
+        opts?.onActivityCommitted,
+      );
       if (outcome === 'delivered') {
         result.delivered++;
       } else if (outcome === 'cancelled') {

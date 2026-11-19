@@ -129,4 +129,29 @@ describe('records draft merge (R16 Slice E)', () => {  it('attaches saved precon
     clearRecordsDraft('usr_re', 'ws_re', 'leads');
     expect(loadRecordsDraft('usr_re', 'ws_re', 'leads')).toBeNull();
   });
+
+  it('clones only touched rows in applyOpsToBase and formats zero-decimal/standard currencies accurately', async () => {
+    const { displayValue } = await import('../src/components/records/useRecordsDraft.js');
+    const row1 = baseRow('row_1', { name: 'Acme' }, { name: 'v1' });
+    const row2 = baseRow('row_2', { name: 'Beta' }, { name: 'v1' });
+    const base = {
+      revision: 1,
+      rows: [row1, row2],
+      columns: [
+        { id: 'name', name: 'Name', type: 'text' as const },
+        { id: 'value', name: 'Deal value', type: 'currency' as const },
+      ],
+      lists: [],
+    };
+    const overlay = applyOpsToBase(base, [
+      { op: 'cell.set', op_id: 'op_1', row_ref: { kind: 'custom', id: 'row_1' }, column_id: 'name', value: 'Acme Two' },
+    ]);
+    expect(overlay.rows[0]).not.toBe(row1);
+    expect(overlay.rows[0]!.cells['name']).toBe('Acme Two');
+    expect(overlay.rows[1]).toBe(row2);
+    expect(row1.cells['name']).toBe('Acme');
+
+    expect(displayValue({ amount: 150000, currency: 'EUR', role: 'offered' })).toBe('EUR 1,500.00');
+    expect(displayValue({ amount: 5000, currency: 'JPY', role: 'offered' })).toBe('JPY 5,000');
+  });
 });

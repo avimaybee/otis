@@ -193,6 +193,40 @@ export interface RecordsSaveRequest {
   operations: RecordEdit[];
 }
 
+export interface RecordsConflictDetail {
+  op_id: string;
+  target_ref: RecordRef;
+  column_id: string;
+  reason: string;
+  base_token?: string;
+  current_token?: string;
+  current_value?: RecordValue;
+  current_display?: string;
+  updated_at?: string | null;
+}
+
+export type RecordsStreamEventName = 'ready' | 'records_changed' | 'membership_revoked' | 'heartbeat';
+
+export interface RecordsStreamAffectedValue {
+  row_ref: RecordRef;
+  column_id: string;
+  value: RecordValue;
+  display?: string;
+  version: string;
+}
+
+export interface RecordsStreamChangeEvent {
+  workspace_id: string;
+  revision: number;
+  source: 'records_batch' | 'agent' | 'workspace_mutation';
+  save_id?: string;
+  actor_user_id?: string;
+  target_list_ids?: string[];
+  affected_values?: RecordsStreamAffectedValue[];
+  requires_refresh: boolean;
+  occurred_at: string;
+}
+
 export interface RecordsSaveResponse {
   status: 'applied' | 'already_applied' | 'conflict' | 'rejected';
   save_id: string;
@@ -202,8 +236,20 @@ export interface RecordsSaveResponse {
   saved?: boolean;
   committed_revision?: number;
   id_mappings?: Record<string, string>;
-  affected_values?: Array<{ row_ref: RecordRef; column_id: string; value: RecordValue; version: string }>;
-  conflicts?: Array<{ op_id: string; message: string; current_value?: RecordValue; submitted_value?: RecordValue }>;
+  affected_values?: RecordsStreamAffectedValue[];
+  conflicts?: Array<{
+    op_id: string;
+    message: string;
+    target_ref?: RecordRef;
+    column_id?: string;
+    reason?: string;
+    base_token?: string;
+    current_token?: string;
+    current_value?: RecordValue;
+    current_display?: string;
+    submitted_value?: RecordValue;
+    updated_at?: string | null;
+  }>;
   errors?: Array<{ op_id: string; code: string; message: string }>;
 }
 
@@ -881,4 +927,76 @@ export function evaluateCalculationTree(
   }
   if (result.currency) return { ok: false, error: 'Number calculation must not mix money inputs.' };
   return result;
+}
+
+const PROPERTY_VERSION_PREFIX = 'pv1:';
+
+function canonicalPropertyJson(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'boolean' || typeof value === 'number') return JSON.stringify(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalPropertyJson(item)).join(',')}]`;
+  }
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort();
+    return `{${keys
+      .filter((key) => record[key] !== undefined)
+      .map((key) => `${JSON.stringify(key)}:${canonicalPropertyJson(record[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
+function fnv1aHexPair(input: string): { len: number; h1: string; h2: string } {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const code = input.charCodeAt(i);
+    h1 ^= code & 0xff;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (code >>> 8) ^ (code & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+    h2 ^= h1 >>> 16;
+  }
+  return {
+    len: input.length,
+    h1: (h1 >>> 0).toString(16).padStart(8, '0'),
+    h2: (h2 >>> 0).toString(16).padStart(8, '0'),
+  };
+}
+
+/**
+ * Deterministic per-property version token for entities, tasks, and drafts so
+ * concurrent edits to unrelated columns do not produce false 409 conflicts.
+ */
+export function propertyCellVersion(
+  scope: string,
+  property: string,
+  value: unknown,
+): string {
+  const safeScope = scope.replace(/[^a-z0-9_-]/gi, '_');
+  const safeProp = property.replace(/[^a-z0-9_-]/gi, '_');
+  const serialized = canonicalPropertyJson(value);
+  const { len, h1, h2 } = fnv1aHexPair(`${safeScope}:${safeProp}:${serialized}`);
+  return `${PROPERTY_VERSION_PREFIX}${safeScope}:${safeProp}:${len}:${h1}${h2}`;
+}
+
+export function isPropertyVersionToken(token: string | undefined): boolean {
+  return typeof token === 'string' && token.startsWith(PROPERTY_VERSION_PREFIX);
+}
+
+export function taskDueVersionKey(
+  dueKind: string | null | undefined,
+  dueLocalDate: string | null | undefined,
+  dueInstant: string | null | undefined,
+  dueTimezone: string | null | undefined,
+): string | null {
+  if (!dueKind || dueKind === 'none') return null;
+  if (dueKind === 'date' || dueKind === 'date_only') {
+    return dueLocalDate ? `date:${dueLocalDate}|${dueTimezone ?? ''}` : null;
+  }
+  if (dueKind === 'instant') return dueInstant ? `instant:${dueInstant}|${dueTimezone ?? ''}` : null;
+  return `${dueKind}:${dueLocalDate ?? dueInstant ?? ''}|${dueTimezone ?? ''}`;
 }

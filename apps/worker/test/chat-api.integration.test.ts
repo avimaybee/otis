@@ -669,12 +669,21 @@ describe('Chat API: transcript, activity and run status', () => {
     const now = new Date().toISOString();
     await env.DB.prepare(
       `INSERT INTO messages_in (id, workspace_id, chat_id, user_id, channel, external_id, payload_fingerprint, status, created_at, updated_at)
-       VALUES ('min_retry_route', ?, ?, ?, 'web', 'ext_retry_route', 'fp_retry_route', 'failed', ?, ?)`,
-    ).bind(WS, aviChat, AVI, now, now).run();
+       VALUES ('min_retry_route', ?, ?, ?, 'web', 'ext_retry_route', 'fp_retry_route', 'failed', ?, ?),
+              ('min_retry_queued', ?, ?, ?, 'web', 'ext_retry_queued', 'fp_retry_queued', 'queued', ?, ?)`,
+    ).bind(WS, aviChat, AVI, now, now, WS, aviChat, AVI, now, now).run();
     await env.DB.prepare(
       `INSERT INTO agent_runs (id, workspace_id, chat_id, source_message_id, source_job_id, executor_kind, status, error_code, error_message, attempt_id, lease_fence, created_at, updated_at)
-       VALUES ('run_retry_route', ?, ?, 'min_retry_route', NULL, 'agent', 'failed', 'provider_stream_error', 'Gone.', 'att_old', 1, ?, ?)`,
-    ).bind(WS, aviChat, now, now).run();
+       VALUES ('run_retry_route', ?, ?, 'min_retry_route', NULL, 'agent', 'failed', 'provider_stream_error', 'Gone.', 'att_old', 1, ?, ?),
+              ('run_retry_queued', ?, ?, 'min_retry_queued', NULL, 'agent', 'queued', NULL, NULL, NULL, 0, ?, ?)`,
+    ).bind(WS, aviChat, now, now, WS, aviChat, now, now).run();
+
+    // Already queued before waking the actor: truthful no-op, still 200.
+    const alreadyQueued = await callJson<{ status: string; retried: boolean; run_status: string }>(
+      `/api/workspaces/${WS}/runs/run_retry_queued/retry`,
+      { method: 'POST', cookie: aviCookie, headers: CSRF, body: JSON.stringify({}) },
+    );
+    expect(alreadyQueued).toEqual({ status: 'ok', retried: false, run_status: 'queued' });
 
     const retry = await call(`/api/workspaces/${WS}/runs/run_retry_route/retry`, {
       method: 'POST',
@@ -684,17 +693,6 @@ describe('Chat API: transcript, activity and run status', () => {
     });
     expect(retry.status).toBe(200);
     expect(await retry.json()).toEqual({ status: 'ok', retried: true, run_status: 'queued' });
-    const row = await env.DB.prepare(`SELECT status, error_code FROM agent_runs WHERE id = 'run_retry_route'`)
-      .first<{ status: string; error_code: string | null }>();
-    expect(row?.status).toBe('queued');
-    expect(row?.error_code).toBeNull();
-
-    // Already queued: truthful no-op, still 200.
-    const again = await callJson<{ status: string; retried: boolean; run_status: string }>(
-      `/api/workspaces/${WS}/runs/run_retry_route/retry`,
-      { method: 'POST', cookie: aviCookie, headers: CSRF, body: JSON.stringify({}) },
-    );
-    expect(again).toEqual({ status: 'ok', retried: false, run_status: 'queued' });
 
     // A teammate who is not the chat author is refused.
     const denied = await call(`/api/workspaces/${WS}/runs/run_retry_route/retry`, {

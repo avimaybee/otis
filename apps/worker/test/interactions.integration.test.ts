@@ -318,12 +318,12 @@ describe('C1 revise and remove on D1', () => {
     // Targeted hydration (row, then entity in one batch — non-quote edits
     // load no siblings) plus one atomic commit batch: no full-workspace
     // scan regardless of workspace size.
-    // 16 prepares: 4 command reads, 4 targeted-hydration reads (including
-    // an indexed redirect hint in the existing batch), 8 commit
+    // 17 prepares: 4 command reads, 4 targeted-hydration reads (including
+    // an indexed redirect hint in the existing batch), 9 commit
     // statements (guard, event, receipt, quota, workspace, interaction row,
-    // chat cursor, run activity).
+    // retrieval_sources dirty upsert, chat cursor, run activity).
     expect(counted.counts().batches).toBe(2);
-    expect(counted.counts().prepares).toBe(16);
+    expect(counted.counts().prepares).toBe(17);
   });
 
   it('replays exact retries without effects and rejects changed payloads', async () => {

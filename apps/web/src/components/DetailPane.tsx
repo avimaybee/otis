@@ -105,9 +105,13 @@ export function DetailPane({ workspaceId, chatId, actionId, onClose, onUndone, o
               variant="outline"
               size="sm"
               type="button"
-              onClick={() => {
-                void navigator.clipboard.writeText(draftText);
-                toast('Draft copied to clipboard');
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(draftText);
+                  toast.success('Draft copied to clipboard');
+                } catch {
+                  toast.error('Could not copy automatically. Select and copy the draft text.');
+                }
               }}
             >
               <CopyIcon /> Copy draft

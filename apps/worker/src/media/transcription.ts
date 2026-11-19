@@ -26,6 +26,7 @@ import {
   importWrappingKey,
 } from '@otis/identity';
 import { generateChatTitle } from '../inbox/repository.js';
+import { dirtyRetrievalSourceStatement } from '../retrieval/index.js';
 import { failRunTerminal } from '../actor/dispatch.js';
 import {
   loadMediaRow,
@@ -356,7 +357,7 @@ async function commitTranscript(
         .prepare(`UPDATE chat_messages SET content_text = ?, updated_at = ? WHERE id = ?`)
         .bind(nextText, params.commitNowIso, message.id),
     );
-    if (nextText) {
+    if (nextText && nextText.trim().length > 0 && !nextText.trim().startsWith('/')) {
       const autoTitle = generateChatTitle(nextText);
       statements.push(
         db
@@ -364,6 +365,13 @@ async function commitTranscript(
             `UPDATE chats SET title = ?, updated_at = ? WHERE id = ? AND workspace_id = ? AND title IN ('New conversation', 'Untitled conversation')`,
           )
           .bind(autoTitle, params.commitNowIso, message.chat_id, params.media.workspace_id),
+        dirtyRetrievalSourceStatement(db, {
+          workspaceId: params.media.workspace_id,
+          sourceKind: 'message',
+          sourceId: message.id,
+          chatId: message.chat_id,
+          sourceUpdatedAt: params.commitNowIso,
+        }),
       );
     }
   }

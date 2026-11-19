@@ -24,6 +24,8 @@ import {
   getWorkspaceRevision,
   handleUndoCommit as commitLedgerUndo,
 } from '@otis/ledger';
+import { notifyActorChatActivity } from '../dispatchHint.js';
+import { publishRetrievalHint } from '../retrieval/index.js';
 import type { Env } from '../index.js';
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
 import { ensureCommandSourceMessage } from '../chat/commandTurn.js';
@@ -439,6 +441,11 @@ export async function handleCommitUndo(
     extraStatements.length > 0 ? extraStatements : undefined,
     { deferRunTransition: true },
   );
+
+  if (result.status === 'applied') {
+    await notifyActorChatActivity(env, workspaceId, chatId);
+    publishRetrievalHint(undefined, env, workspaceId);
+  }
 
   const data = (result.data ?? {}) as {
     reverted_action_ids?: string[];

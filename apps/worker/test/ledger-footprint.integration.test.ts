@@ -424,7 +424,7 @@ describe('015A.1 changed-only projection persistence', () => {
       }
       // Full single-operation footprint is identical for 6 and 40 entities:
       // 9 pre-batch reads + 7 batch statements.
-      expect(counter.totals.statements).toBe(16);
+      expect(counter.totals.statements).toBe(17);
       measured[workspaceId] = { ...counter.totals };
     }
     // D1 metadata assertions (miniflare provides meta on run/all/batch;
@@ -435,9 +435,9 @@ describe('015A.1 changed-only projection persistence', () => {
     // Same 7-statement batch on both sizes: identical rows written, while
     // rows read scale with unrelated records (state load is the remaining
     // read cost, explicitly sequenced after this write bound).
-    expect(measured[WS_SMALL]).toMatchObject({ statements: 16, rowsRead: 34, rowsWritten: 21 });
-    expect(measured[WS_LARGE]!.statements).toBe(16);
-    expect(measured[WS_LARGE]!.rowsWritten).toBe(21);
+    expect(measured[WS_SMALL]).toMatchObject({ statements: 17, rowsRead: 36, rowsWritten: 24 });
+    expect(measured[WS_LARGE]!.statements).toBe(17);
+    expect(measured[WS_LARGE]!.rowsWritten).toBe(24);
     // Reads scale with unrelated records (state load); writes do not.
     // LARGE observed at 139 rows in this env; assert relationally so the
     // regression tracks scaling, not one engine's accounting.

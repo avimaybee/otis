@@ -20,6 +20,7 @@ import {
   type TelegramDraftPreview,
 } from '../inbox/telegramDelivery.js';
 import { getTurnContext, type AssembledTurnContext } from './context.js';
+import { publishRetrievalHint, type RetrievalEnv } from '../retrieval/index.js';
 import { loadInferenceImageBytes, type ImageDetail } from '../media/renditions.js';
 import { publishAgentActivity } from './activity.js';
 import { liveChatBus } from '../chat/liveBus.js';
@@ -265,6 +266,7 @@ export interface AgentHandlerOptions {
   fetchFn?: FetchFn;
   maxRoundsPerSlice?: number;
   limits?: AgentLimitsConfig;
+  retrieval?: Partial<RetrievalEnv>;
   clock?: () => Date;
   testHooks?: {
     beforeToolExecution?: (call: AssistantCall, actionId: string) => Promise<void>;
@@ -526,6 +528,11 @@ export class AgentHandler implements TurnHandler {
     } else {
       progress = createInitialProgress();
     }
+    if (!progress.timing) {
+      progress.timing = { startedAtMs: this.now().getTime() };
+    } else if (progress.timing.startedAtMs == null) {
+      progress.timing.startedAtMs = this.now().getTime();
+    }
 
     if (progress.phase === 'completed' && progress.finalAnswer !== undefined) {
       // Legacy rows may hold an empty reply from before the empty-answer
@@ -686,10 +693,11 @@ export class AgentHandler implements TurnHandler {
     const maxRounds = this.options?.maxRoundsPerSlice ?? 2;
     let roundsExecutedThisTurn = 0;
     // Reuse unchanged context across linked provider rounds within one turn:
-    // a new steering input rewrites ctx.sourceText and fresh tool results may
-    // change memory, so either invalidates the cache. The embedded clock
-    // string freezes on reuse, keeping one turn on one timestamp.
-    let cachedContext: { sourceText: string; toolResults: number; value: AssembledTurnContext } | null = null;
+    // a new steering input rewrites ctx.sourceText and committed mutating
+    // tools bump contextMutationVersion; read-only queries leave it cached.
+    let contextMutationVersion = 0;
+    let cachedContext: { sourceText: string; mutationVersion: number; value: AssembledTurnContext } | null = null;
+    const vectorCache = new Map<string, number[]>();
     // Per-slice image content reuse: R2 bytes are read and encoded once per
     // execution slice, then replayed from memory on later rounds. Never
     // checkpointed, never shared across restarts; a resumed slice rebuilds
@@ -712,6 +720,7 @@ export class AgentHandler implements TurnHandler {
     // Genuinely per-run thinking budget: round publishers share it so the
     // display cap is not reset by round boundaries.
     const thinkingBudget: SharedThinkingBudget = createThinkingBudget();
+    let retrievalHintSent = false;
 
     slice: while (roundsExecutedThisTurn < maxRounds) {
       if (progress.phase === 'completed') {
@@ -740,12 +749,11 @@ export class AgentHandler implements TurnHandler {
         const conversationMessages: ProviderMessage[] = [];
 
         // Authoritative assembled context (memory, summaries, preferences).
-        // Reused across linked rounds until steering or tool writes change it.
-        const toolResultCount = progress.completedToolResults.length;
-        if (!cachedContext || cachedContext.sourceText !== ctx.sourceText || cachedContext.toolResults !== toolResultCount) {
+        // Reused across read-only rounds until steering or an actual state-mutating tool changes it.
+        if (!cachedContext || cachedContext.sourceText !== ctx.sourceText || cachedContext.mutationVersion !== contextMutationVersion) {
           cachedContext = {
             sourceText: ctx.sourceText,
-            toolResults: toolResultCount,
+            mutationVersion: contextMutationVersion,
             value: await getTurnContext(ctx.db, {
               workspaceId: ctx.workspaceId,
               actorUserId,
@@ -757,6 +765,8 @@ export class AgentHandler implements TurnHandler {
               platformKeyPresent,
               currentModelKey: runRow.model_key,
               currentEffortLabel,
+              retrievalEnv: this.options?.retrieval,
+              vectorCache,
             }),
           };
         }
@@ -1477,9 +1487,14 @@ export class AgentHandler implements TurnHandler {
           let streamOutcome: 'complete' | 'interrupted' = 'complete';
 
           try {
+            const nowMs = () => this.now().getTime();
             const publicStream = async function* () {
               for await (const event of stream) {
                 if (event.type === 'text_delta') {
+                  if (progress.timing && progress.timing.firstTextMs == null && event.text.length > 0) {
+                    const start = progress.timing.startedAtMs ?? nowMs();
+                    progress.timing.firstTextMs = Math.max(0, nowMs() - start);
+                  }
                   publisher.pushText(event.text);
                 } else if (event.type === 'provider_thought_summary') {
                   publisher.pushThinking({
@@ -1773,11 +1788,20 @@ export class AgentHandler implements TurnHandler {
           }
           progress.phase = 'completed';
           progress.finalAnswer = collectedRound.text;
+          progress.finalUsage = collectedRound.usage ?? null;
+          if (progress.timing) {
+            progress.timing.completedAtMs = this.now().getTime();
+          }
           consumeTruncationRepair(progress);
           if (!(await this.saveProgress(ctx, progress))) {
-            progress.phase = 'provider_pending'; progress.finalAnswer = undefined;
+            progress.phase = 'provider_pending'; progress.finalAnswer = undefined; progress.finalUsage = undefined;
+            if (progress.timing) progress.timing.completedAtMs = undefined;
             if (!(await this.saveProgress(ctx, progress))) return { kind: 'failed', errorCode: 'lease_lost', errorMessage: 'Lease lost before finishing.' };
             return { kind: 'continuation', progressJson: JSON.stringify(progress) };
+          }
+          if (!retrievalHintSent) {
+            retrievalHintSent = true;
+            publishRetrievalHint(undefined, { DISPATCH_QUEUE: this.options?.pdfQueue }, ctx.workspaceId);
           }
           return { kind: 'completed', replyText: collectedRound.text };
         }
@@ -1936,6 +1960,8 @@ export class AgentHandler implements TurnHandler {
               toolName: call.name,
               toolArgs: call.args,
               maxDailyActions: this.options?.limits?.maxDailyActions,
+              retrieval: this.options?.retrieval,
+              vectorCache,
             });
 
             // Complete step
@@ -2024,6 +2050,16 @@ export class AgentHandler implements TurnHandler {
             args: call.args,
             result,
           });
+          if (
+            MUTATING_TOOL_NAMES.has(call.name) &&
+            (result.status === 'applied' || result.committed_revision != null)
+          ) {
+            contextMutationVersion += 1;
+            if (!retrievalHintSent) {
+              retrievalHintSent = true;
+              publishRetrievalHint(undefined, { DISPATCH_QUEUE: this.options?.pdfQueue }, ctx.workspaceId);
+            }
+          }
 
           progress.nextToolIndex += 1;
           if (!(await this.saveProgress(ctx, progress))) {

@@ -74,6 +74,7 @@ export function SettingsPane({
   const [personalError, setPersonalError] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
   const [modelsError, setModelsError] = useState('');
+  const [providerOverrides, setProviderOverrides] = useState<Array<{ provider: 'gemini' | 'opencode_go'; label: string; status: string; hasPlatformFallback: boolean }>>([]);
 
   useEffect(() => {
     if (showCreateWs) {
@@ -133,11 +134,39 @@ export function SettingsPane({
       setModelsError('Could not load the model catalog. Personal settings still work.');
     }
   };
+  const loadProviderOverrides = async () => {
+    const scope = workspaceId;
+    if (!isOwner || typeof api.credentialStatus !== 'function') {
+      setProviderOverrides([]);
+      return;
+    }
+    const candidates: Array<{ provider: 'gemini' | 'opencode_go'; label: string }> = [
+      { provider: 'gemini', label: 'Gemini' },
+      { provider: 'opencode_go', label: 'OpenCode Go' },
+    ];
+    const settled = await Promise.all(
+      candidates.map(async (item) => {
+        const res = await api.credentialStatus(scope, item.provider).catch(() => null);
+        if (res?.credential?.source === 'workspace') {
+          return {
+            provider: item.provider,
+            label: item.label,
+            status: res.credential.status,
+            hasPlatformFallback: Boolean(res.credential.has_platform_fallback),
+          };
+        }
+        return null;
+      }),
+    );
+    if (liveScope.current !== scope) return;
+    setProviderOverrides(settled.filter((entry): entry is NonNullable<typeof entry> => entry !== null));
+  };
   useEffect(() => {
     setMessage('');
     void loadPersonal();
     void loadWorkspace();
     void loadModels();
+    void loadProviderOverrides();
     api.listMembers(workspaceId).then(res => {
       if (liveScope.current !== workspaceId) return;
       setMemberList(res.members);
@@ -164,6 +193,21 @@ export function SettingsPane({
     try { const result = await api.updateWorkspaceSettings(workspaceId, { default_model: key === 'none' ? null : key }); setDefaultModel(result.settings.default_model); setSaved('Saved'); onUpdated?.(); }
     catch (err) { handleError(err); }
     finally { setBusy(null); }
+  };
+  const clearProviderOverride = async (provider: 'gemini' | 'opencode_go', label: string) => {
+    if (busy || typeof api.deleteCredential !== 'function') return;
+    setBusy(`clear_${provider}`); setMessage(''); setSaved('');
+    try {
+      await api.deleteCredential(workspaceId, provider);
+      await loadProviderOverrides();
+      await loadModels();
+      setSaved(`Removed custom ${label} override. Using platform default.`);
+      onUpdated?.();
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setBusy(null);
+    }
   };
   const saveWorkspaceName = async () => {
     const trimmed = wsName.trim();
@@ -236,8 +280,12 @@ export function SettingsPane({
       const link = `${origin}/?invite=${result.token}`;
       setInviteEmail('');
       setCreatedInviteLink({ email: trimmed, link, expiresAt: result.expires_at });
-      await navigator.clipboard.writeText(link).catch(() => {});
-      setSaved(`Invite link ready for ${trimmed} (copied to clipboard)`);
+      try {
+        await navigator.clipboard.writeText(link);
+        setSaved(`Invite link ready for ${trimmed} (copied to clipboard)`);
+      } catch {
+        setSaved(`Invite link ready for ${trimmed}. Use Copy link below to copy it.`);
+      }
     } catch (err) { handleError(err); }
     finally { setBusy(null); }
   };
@@ -248,8 +296,13 @@ export function SettingsPane({
       const result = await api.createInvite(workspaceId, '*');
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
       const link = `${origin}/?invite=${result.token}`;
-      await navigator.clipboard.writeText(link);
-      setSaved('Invite link copied to clipboard!');
+      try {
+        await navigator.clipboard.writeText(link);
+        setSaved('Invite link copied to clipboard!');
+      } catch {
+        setCreatedInviteLink({ email: 'Anyone with link', link, expiresAt: result.expires_at });
+        setMessage('Invite link created, but automatic copy failed. Copy it manually below.');
+      }
     } catch (err) { handleError(err); }
     finally { setBusy(null); }
   };
@@ -590,6 +643,23 @@ export function SettingsPane({
                           />
                         </div>
                       )}
+                      {providerOverrides.map((ov) => (
+                        <div key={ov.provider} className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs">
+                          <span className="text-muted-foreground">
+                            Custom {ov.label} workspace key ({ov.status}) {ov.hasPlatformFallback ? 'overrides platform default.' : 'is active.'}
+                          </span>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-7 px-2 text-xs shrink-0"
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() => void clearProviderOverride(ov.provider, ov.label)}
+                          >
+                            {busy === `clear_${ov.provider}` ? 'Clearing…' : ov.hasPlatformFallback ? 'Use platform key' : 'Remove key'}
+                          </Button>
+                        </div>
+                      ))}
                     </div>
                   </div>
 
@@ -631,8 +701,12 @@ export function SettingsPane({
                           type="button"
                           className="h-7 px-2 text-xs shrink-0"
                           onClick={async () => {
-                            await navigator.clipboard.writeText(createdInviteLink.link).catch(() => {});
-                            setSaved('Copied to clipboard');
+                            try {
+                              await navigator.clipboard.writeText(createdInviteLink.link);
+                              setSaved('Copied to clipboard');
+                            } catch {
+                              setMessage('Could not copy invite link automatically. Copy it manually from the box above.');
+                            }
                           }}
                         >
                           Copy link

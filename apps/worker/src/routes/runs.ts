@@ -4,10 +4,11 @@
  * preserved (stop is not undo).
  */
 
-import type { MemorySourceReference, PendingClarification, PublicActivity, RunActionSummary, RunBatchResponse, RunDetailResponse, RunStepSummary } from '@otis/contracts';
+import type { MemorySourceReference, PendingClarification, PublicActivity, RunActionSummary, RunBatchResponse, RunDetailResponse, RunStepSummary, RunUsageSummary } from '@otis/contracts';
 import type { AgentRun } from '@otis/contracts';
 import { DOMAIN_BOUNDS } from '@otis/contracts';
 import { retryRun, stopRun, ActorError } from '../actor/dispatch.js';
+import { publishDispatchHint } from '../dispatchHint.js';
 import type { Env } from '../index.js';
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
 import { publicActivityFromRow } from '../chat/activity.js';
@@ -129,7 +130,7 @@ export async function handleGetRun(
   const runRow = await env.DB
     .prepare(
       `SELECT id, workspace_id, chat_id, source_message_id, source_job_id, executor_kind, status,
-              model_key, attempt_id, lease_fence, error_code, error_message, created_at, updated_at
+              model_key, attempt_id, lease_fence, error_code, error_message, agent_progress_json, created_at, updated_at
        FROM agent_runs WHERE id = ? AND workspace_id = ?`,
     )
     .bind(runId, workspaceId)
@@ -192,6 +193,7 @@ export async function handleGetRun(
     activities,
     pending_clarification: clarification ? mapClarificationRow(clarification) : null,
     status: run.status,
+    usage: summarizeRunUsage(runRow['agent_progress_json']),
   };
   const memoryIds = collectMemoryIds(steps);
   body.sources = [];
@@ -249,13 +251,14 @@ export async function handleListRuns(
     await env.DB
       .prepare(
         `SELECT id, workspace_id, chat_id, source_message_id, source_job_id, executor_kind, status,
-                model_key, attempt_id, lease_fence, error_code, error_message, created_at, updated_at
+                model_key, attempt_id, lease_fence, error_code, error_message, agent_progress_json, created_at, updated_at
          FROM agent_runs WHERE workspace_id = ? AND id IN (${placeholders})`,
       )
       .bind(workspaceId, ...ids)
       .all<Record<string, unknown>>()
   ).results || [];
   const runsById = new Map(runRows.map((row) => [String(row['id']), parseRun(row)]));
+  const progressByRunId = new Map(runRows.map((row) => [String(row['id']), row['agent_progress_json']]));
   if (runsById.size === 0) {
     return jsonSuccess({ runs: [] } satisfies RunBatchResponse, 200, { 'x-request-id': requestId });
   }
@@ -439,6 +442,7 @@ export async function handleListRuns(
       sources: (memoryIdsByRun.get(id) ?? [])
         .map((memoryId) => sourceById.get(memoryId))
         .filter((source): source is MemorySourceReference => Boolean(source)),
+      usage: summarizeRunUsage(progressByRunId.get(id)),
     });
   }
   return jsonSuccess({ runs } satisfies RunBatchResponse, 200, { 'x-request-id': requestId });
@@ -467,6 +471,64 @@ function parseStringArray(value: unknown): string[] {
   } catch {
     return [];
   }
+}
+
+interface RawUsage {
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  cacheReadTokens?: unknown;
+  reasoningTokens?: unknown;
+  totalTokens?: unknown;
+}
+
+function summarizeRunUsage(progressJson: unknown): RunUsageSummary | null {
+  if (typeof progressJson !== 'string' || !progressJson) return null;
+  let parsed: {
+    completedRounds?: Array<{ usage?: RawUsage | null }>;
+    finalUsage?: RawUsage | null;
+    timing?: { startedAtMs?: unknown; firstTextMs?: unknown; completedAtMs?: unknown };
+  };
+  try {
+    parsed = JSON.parse(progressJson) as typeof parsed;
+  } catch {
+    return null;
+  }
+  const rounds = Array.isArray(parsed.completedRounds) ? parsed.completedRounds : [];
+  const usages: RawUsage[] = [];
+  for (const r of rounds) {
+    if (r?.usage && typeof r.usage === 'object') usages.push(r.usage);
+  }
+  if (parsed.finalUsage && typeof parsed.finalUsage === 'object') {
+    usages.push(parsed.finalUsage);
+  }
+  const sumNullable = (getter: (u: RawUsage) => unknown): number | null => {
+    let seen = false;
+    let total = 0;
+    for (const u of usages) {
+      const val = getter(u);
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        seen = true;
+        total += val;
+      }
+    }
+    return seen ? total : null;
+  };
+  const startedAtMs = typeof parsed.timing?.startedAtMs === 'number' && Number.isFinite(parsed.timing.startedAtMs) ? parsed.timing.startedAtMs : null;
+  const completedAtMs = typeof parsed.timing?.completedAtMs === 'number' && Number.isFinite(parsed.timing.completedAtMs) ? parsed.timing.completedAtMs : null;
+  const firstTextMs = typeof parsed.timing?.firstTextMs === 'number' && Number.isFinite(parsed.timing.firstTextMs) ? parsed.timing.firstTextMs : null;
+  const totalMs = startedAtMs !== null && completedAtMs !== null && completedAtMs >= startedAtMs ? completedAtMs - startedAtMs : null;
+  const roundsCount = rounds.length + (parsed.finalUsage ? 1 : 0);
+  if (usages.length === 0 && roundsCount === 0 && firstTextMs === null && totalMs === null) return null;
+  return {
+    input_tokens: sumNullable((u) => u.inputTokens),
+    output_tokens: sumNullable((u) => u.outputTokens),
+    cache_read_tokens: sumNullable((u) => u.cacheReadTokens),
+    reasoning_tokens: sumNullable((u) => u.reasoningTokens),
+    total_tokens: sumNullable((u) => u.totalTokens),
+    rounds_count: roundsCount,
+    first_text_ms: firstTextMs,
+    total_ms: totalMs,
+  };
 }
 
 /**
@@ -537,6 +599,7 @@ export async function handleRetryRun(
   workspaceId: string,
   runId: string,
   requestId: string,
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   const scope = await requireWorkspaceScope(request, env.DB, workspaceId, requestId, { csrf: true });
   if (scope instanceof Response) return scope;
@@ -547,6 +610,9 @@ export async function handleRetryRun(
       runId,
       actorUserId: scope.user.id,
     });
+    if (result.retried) {
+      publishDispatchHint(ctx, env, workspaceId);
+    }
     return jsonSuccess(
       { status: 'ok', retried: result.retried, run_status: result.status },
       200,

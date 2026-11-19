@@ -809,8 +809,9 @@ describe('009A Telegram text loop (workerd + D1)', () => {
     expect(retryPrompt).toBeTruthy();
     expect((JSON.parse(retryPrompt!.payload_json) as { text: string }).text).toContain('missing detail');
 
-    // A usable date resumes the same pending task.
-    const usable = await postWebhook(textUpdate(7403, 777002, '2026-10-15', botMessageId));
+    // A usable future date resumes the same pending task without leaking into /today's due list.
+    const futureDate = new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10);
+    const usable = await postWebhook(textUpdate(7403, 777002, futureDate, botMessageId));
     expect(((await usable.json()) as { status: string }).status).toBe('accepted');
     const resolved = await env.DB
       .prepare(`SELECT status FROM pending_clarifications WHERE run_id = ?`)

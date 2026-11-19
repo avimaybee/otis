@@ -194,17 +194,25 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
 
   // --- Production In-Memory Streaming Mode (Zero D1 Polling Loop) ---
   let unsubscribeLiveBus: (() => void) | undefined;
+  let unsubscribeCatchUp: (() => void) | undefined;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       controller.enqueue(encoder.encode('retry: 2000\n\n'));
 
+      const cleanup = () => {
+        closed = true;
+        if (heartbeatTimer) clearInterval(heartbeatTimer);
+        unsubscribeLiveBus?.();
+        unsubscribeCatchUp?.();
+      };
+
       // 1. Initial membership check
       const isMember = await verifyStreamMembership(db, options, queryCount, sessionCache, now());
       if (!isMember) {
         controller.enqueue(formatEvent('membership_revoked', { workspace_id: options.workspaceId }));
-        closed = true;
+        cleanup();
         controller.close();
         return;
       }
@@ -258,21 +266,21 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
           controller.enqueue(
             formatEvent('resync_required', { latest_cursor: err.latestCursor }),
           );
-          closed = true;
+          cleanup();
           controller.close();
           return;
         }
         controller.enqueue(
           formatEvent('resync_required', { latest_cursor: cursor }),
         );
-        closed = true;
+        cleanup();
         controller.close();
         return;
       }
       draining = false;
       if (bufferOverflow) {
         controller.enqueue(formatEvent('resync_required', { latest_cursor: cursor }));
-        closed = true;
+        cleanup();
         controller.close();
         return;
       }
@@ -283,7 +291,7 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
         try {
           controller.enqueue(formatEvent(event.name, event.data, event.id));
         } catch {
-          closed = true;
+          cleanup();
           break;
         }
         if (closed) break;
@@ -292,15 +300,42 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
         }
       }
 
-      // 4. In-memory heartbeat timer with periodic membership re-check and D1 catch-up
+      let catchUpInflight: Promise<void> | null = null;
+      const drainOutsideActorCatchUp = () => {
+        if (closed || catchUpInflight) return;
+        catchUpInflight = (async () => {
+          try {
+            const read = await readChatActivity(
+              db,
+              { workspaceId: options.workspaceId, chatId: options.chatId, afterCursor: cursor },
+              queryCount,
+            );
+            for (const activity of read.activities) {
+              if (closed) break;
+              controller.enqueue(formatEvent('activity', activity, activity.cursor));
+              cursor = Math.max(cursor, activity.cursor);
+            }
+          } catch {
+            // Transient catch-up failures recover on the next notification or backstop tick.
+          } finally {
+            catchUpInflight = null;
+          }
+        })();
+      };
+
+      unsubscribeCatchUp = liveChatBus.subscribeCatchUp(options.workspaceId, options.chatId, drainOutsideActorCatchUp);
+
+      // 4. In-memory heartbeat timer: checks membership every tick and runs
+      // D1 catch-up only every 4th tick (~60s backstop) when idle; outside-actor
+      // mutations trigger immediate catch-up via subscribeCatchUp.
+      let heartbeatTicks = 0;
       heartbeatTimer = setInterval(async () => {
         if (closed) {
           if (heartbeatTimer) clearInterval(heartbeatTimer);
           return;
         }
         if (now() - startedAt >= maxStreamMs) {
-          closed = true;
-          unsubscribeLiveBus?.();
+          cleanup();
           try {
             controller.close();
           } catch {
@@ -311,30 +346,21 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
         try {
           const isMember = await verifyStreamMembership(db, options, queryCount, sessionCache, now());
           if (!isMember) {
-            closed = true;
-            if (heartbeatTimer) clearInterval(heartbeatTimer);
-            unsubscribeLiveBus?.();
+            cleanup();
             controller.enqueue(formatEvent('membership_revoked', { workspace_id: options.workspaceId }));
             controller.close();
             return;
           }
-          const read = await readChatActivity(
-            db,
-            { workspaceId: options.workspaceId, chatId: options.chatId, afterCursor: cursor },
-            queryCount,
-          );
-          for (const activity of read.activities) {
-            controller.enqueue(formatEvent('activity', activity, activity.cursor));
-            cursor = Math.max(cursor, activity.cursor);
+          heartbeatTicks += 1;
+          if (heartbeatTicks % 4 === 0) {
+            drainOutsideActorCatchUp();
           }
           controller.enqueue(formatEvent('heartbeat', { cursor }));
         } catch {
           try {
             controller.enqueue(formatEvent('heartbeat', { cursor }));
           } catch {
-            closed = true;
-            if (heartbeatTimer) clearInterval(heartbeatTimer);
-            unsubscribeLiveBus?.();
+            cleanup();
           }
         }
       }, heartbeatMs);
@@ -343,6 +369,7 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
       closed = true;
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       unsubscribeLiveBus?.();
+      unsubscribeCatchUp?.();
     },
   });
 

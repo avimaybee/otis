@@ -283,12 +283,14 @@ export function TelegramConnection({ workspaceId, workspaceName }: { workspaceId
               className="otis-button"
               type="button"
               onClick={async () => {
+                setError('');
                 try {
                   await navigator.clipboard.writeText(phase.link);
                   setCopiedLink(true);
                   setTimeout(() => setCopiedLink(false), 2000);
                 } catch {
-                  /* clipboard fallback */
+                  setCopiedLink(false);
+                  setError('Could not copy link automatically. Open Telegram directly or copy the link manually.');
                 }
               }}
             >

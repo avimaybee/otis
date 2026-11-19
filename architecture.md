@@ -12,9 +12,10 @@ Accept input durably, execute authorized work once, preserve sources/history, re
 |---|---|
 | Worker HTTP | Session/membership/CSRF, bounded routes, acceptance and private downloads |
 | WorkspaceActor | Immediate dispatch, bounded recovery slices, live SSE execution venue and best-effort Stop |
-| D1 | Identity, conversations/sources and search indexes, runs/steps/receipts/outbox, events/projections, memory/media/brief metadata |
+| D1 | Identity, conversations/sources and search/retrieval indexes (`retrieval_sources`, `retrieval_chunks`, `retrieval_extra_fts`, `retrieval_control`, `retrieval_vector_cleanups`), runs/steps/receipts/outbox, events/projections, memory/media/brief metadata |
 | R2 | Private original audio/images/PDFs, retained image renditions and extracted document text |
-| Queue | Delayed continuation/retry hints and fallback dispatch |
+| Vectorize (optional) | Semantic 768-dim vectors (`otis-retrieval`) keyed by `workspace_id`; D1 `retrieval_extra_fts` serves exact/FTS5 fallback when unset or quota-bound |
+| Queue | Delayed continuation/retry hints, fallback dispatch, and background `retrieval_index` batches |
 | Cron | Recover durable due work, selected briefs, transcription/delivery and media cleanup |
 | React/PWA | Local optimistic view, scoped drafts/outbox/capture and static offline shell |
 | Provider adapters | Exact model endpoint, streaming/tool protocol, image/audio input and safe errors |
@@ -35,7 +36,7 @@ Platform keys are runtime secrets. Optional encrypted workspace BYOK takes prior
 
 ## 5. Schema ownership
 
-The single [migration sequence](migrations) owns numbering. Identity/conversation sources precede ledger references; actor, memory, media/images and briefs extend it. Inspect actual local/remote migration state, never a dated count in a runbook.
+The single [migration sequence](migrations) owns numbering. Identity/conversation sources precede ledger references; actor, memory, media/images, briefs and derived retrieval indexes (`0035_retrieval.sql`) extend it. Inspect actual local/remote migration state, never a dated count in a runbook.
 
 Ledger commands own business events/projections. The current Records manual Save route is an unresolved exception: it writes projections directly and must be replaced under R16. Other canonical stores have their own owners. Events retain schema version, committed workspace order, actor, channel, source and provenance. Tables carrying workspace-owned data include workspace scope. Ordinary event history is append-only.
 
@@ -75,9 +76,9 @@ Terminal failed/partial runs expose author-scoped `POST /runs/:runId/retry` and 
 
 ## 11. Context and memory
 
-[Context assembly](apps/worker/src/agent/context.ts) batches initial scoped reads, loads bounded recent transcript/active notes, matched entity memory/FTS, current summaries/disputes and saved brief references. [Memory refresh](apps/worker/src/agent/memory.ts) derives extractive summaries from canonical records.
+[Context assembly](apps/worker/src/agent/context.ts) batches initial scoped reads, loads bounded recent transcript/active notes, token-matched/hybrid entity memory and FTS/semantic sources (`0035_retrieval.sql`), current summaries/disputes and saved brief references without scanning all workspace entities/aliases. [Memory refresh](apps/worker/src/agent/memory.ts) derives extractive summaries from canonical records.
 
-Durable-note prompt entries carry scope, resolved subject and observation date. Direct `get_memory` reads reject inactive/suppressed entries and restrict member preferences to their subject. Assembled context is reused within an execution slice until source text or completed-tool-result count changes. Remaining work concerns retrieval relevance, older-text/source coverage, visible-result references and unnecessary reloads after read-only tool results. The bounded recent window is not comprehensive recall.
+Durable-note prompt entries carry scope, resolved subject and observation date. Direct `get_memory` and `readWorkspaceMessageSource` reads reject inactive/suppressed entries and restrict member preferences to their subject. Assembled context is reused within an execution slice across read-only tool rounds via `contextMutationVersion` until source text or mutating tool results commit. Remaining work concerns live Vectorize/model quality evaluation and visible-result ordinal references. The bounded recent window is not comprehensive recall.
 
 Attachment receipts retain original identity. The handler replays current/latest selected images and scoped `query attachments`/`view_image` reads discover older ones. Standard renditions are retained/reused; original-detail reads remain possible. Pixels are not checkpointed as base64.
 
@@ -87,7 +88,7 @@ Attachment receipts retain original identity. The handler replays current/latest
 
 [Stream publisher](apps/worker/src/agent/streamPublish.ts) emits first text promptly, coalesces previews and persists bounded text on round close; Thinking still has bounded durable batches. Final messages/receipts and activity cursors support reconnect.
 
-For attempt-bearing turns, [public activity](apps/worker/src/agent/activity.ts) gates both cursor update and insert on the holder predicate and broadcasts only an inserted durable row; aborted turns publish nothing. Remaining work is concrete: production heartbeat still reads D1 activity; outside-actor publications depend on catch-up; reconnect triggers full snapshot refresh; live access revocation remains periodically checked. The target is direct preview plus bounded authoritative recovery, not database polling for tokens or a new streaming service.
+For attempt-bearing turns, [public activity](apps/worker/src/agent/activity.ts) gates both cursor update and insert on the holder predicate and broadcasts only an inserted durable row; aborted turns publish nothing. [Live stream](apps/worker/src/chat/stream.ts) subscribes to [LiveChatBus](apps/worker/src/chat/liveBus.ts) catch-up wakeups triggered by actor and outside-actor writers with a 60-second safety backstop rather than every-15s D1 polling. Remaining work concerns full snapshot-reload optimization on reconnect and deployed CPU/billing measurement.
 
 ## 13. Media and voice
 
@@ -109,7 +110,7 @@ Keep ordinary Worker CPU below 10 ms and D1 use comfortably below 5 million read
 
 Current official [Workers limits](https://developers.cloudflare.com/workers/platform/limits/), [D1 pricing](https://developers.cloudflare.com/d1/platform/pricing/), [D1 limits](https://developers.cloudflare.com/d1/platform/limits/) and [Images pricing](https://developers.cloudflare.com/images/pricing/) were checked 2026-10-07. Images Free includes 5,000 unique transformations/month; exceeding it rejects new transforms rather than granting unlimited free normalization. Do not use query count as a CPU proof.
 
-Record non-sensitive acceptance/dispatch/context/provider/first-text/completion timings, query rows and network/render costs. Current adapters expose usage and tool-round checkpoints retain it, but the text-only final branch does not retain its round usage; complete run accounting remains open. Extend existing run records, without a new analytics system. Never log keys, provider bodies, field notes or audio.
+Record non-sensitive acceptance/dispatch/context/provider/first-text/completion timings, query rows and network/render costs. Current adapters and [AgentHandler](apps/worker/src/agent/handler.ts) retain both tool-round usage and Case 1 `finalUsage`/timing on `agent_runs` (`RunDetailResponse.usage`). Never log keys, provider bodies, field notes or audio.
 
 ## 16. Operations and acceptance
 

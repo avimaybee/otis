@@ -465,8 +465,11 @@ export interface TranscriptProps {
   positionKey?: string;
   workspaceId?: string;
   chatId?: string | null;
+  highlightMessageId?: string | null;
+  onHighlightCleared?: () => void;
+  onPrefillStarter?: (text: string) => void;
 }
-export function Transcript({ messages, members, currentUserId, steps, run, runs = {}, activities = [], transients = {}, pendingUnread = 0, onJumpToLatest, onInspectAction, onReply, onRetryRun, onRetryQuestions, questionsFailed = false, onInspectSource, onEditMessage, loading, hasOlder, loadingOlder, onLoadOlder, delivery = {}, onRetryMessage, onDiscardMessage, olderError = null, followSignal = 0, positionKey = '', workspaceId, chatId }: TranscriptProps) {
+export function Transcript({ messages, members, currentUserId, steps, run, runs = {}, activities = [], transients = {}, pendingUnread = 0, onJumpToLatest, onInspectAction, onReply, onRetryRun, onRetryQuestions, questionsFailed = false, onInspectSource, onEditMessage, loading, hasOlder, loadingOlder, onLoadOlder, delivery = {}, onRetryMessage, onDiscardMessage, olderError = null, followSignal = 0, positionKey = '', workspaceId, chatId, highlightMessageId = null, onHighlightCleared, onPrefillStarter }: TranscriptProps) {
   // Sole follow/release/Jump owner. Instant adjustments only: no animated
   // token-driven scrolling, so reduced motion is honored by construction.
   // Native overflow-anchor (default) owns prepend/in-place anchoring; no
@@ -477,6 +480,36 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
     followRef.current = isAtBottom;
   }, [isAtBottom]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const olderJumpAttemptsRef = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (!highlightMessageId) return;
+    const exists = messages.some((message) => message.id === highlightMessageId);
+    if (exists) {
+      const container = scrollRef.current;
+      if (container) {
+        const nodes = container.querySelectorAll<HTMLElement>('[data-message-id]');
+        for (const node of nodes) {
+          if (node.dataset.messageId === highlightMessageId) {
+            if (typeof node.scrollIntoView === 'function') {
+              node.scrollIntoView({ block: 'center', behavior: 'auto' });
+            }
+            break;
+          }
+        }
+      }
+      if (onHighlightCleared) {
+        const timer = setTimeout(() => onHighlightCleared(), 3000);
+        return () => clearTimeout(timer);
+      }
+      return undefined;
+    }
+    const attempts = olderJumpAttemptsRef.current[highlightMessageId] ?? 0;
+    if (!loading && !loadingOlder && hasOlder && onLoadOlder && attempts < 3) {
+      olderJumpAttemptsRef.current[highlightMessageId] = attempts + 1;
+      onLoadOlder();
+    }
+    return undefined;
+  }, [highlightMessageId, messages, loading, loadingOlder, hasOlder, onLoadOlder, onHighlightCleared, scrollRef]);
   const allRuns = run?.run?.id ? { ...runs, [run.run.id]: run } : runs;
   // F12: grouped once per input change; the message map below only looks up.
   const activitiesByRun = useMemo(() => groupActivitiesByRun(activities), [activities]);
@@ -652,7 +685,7 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
     <div className="otis-transcript flex-1 overflow-y-auto" ref={scrollRef} tabIndex={0} role="log" aria-label="Conversation" aria-live="polite" aria-busy={busy}>
       <div ref={contentRef} className={`otis-transcript__inner mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-4${!messages.length ? ' otis-transcript__inner--empty' : ''}`}>
         {hasOlder && <Button variant="ghost" size="sm" className="otis-load-older" type="button" disabled={loadingOlder} onClick={() => onLoadOlder?.()}>{olderError ?? (loadingOlder ? 'Loading…' : 'Load earlier messages')}</Button>}
-        {loading && !messages.length ? <p className="otis-run__status text-sm">Opening conversation…</p> : !messages.length && !steps.length && <div className="otis-empty"><h2 className="otis-empty__title text-xl">What’s happening?</h2><p className="otis-empty__subtitle text-sm text-subtle mt-1">Keep track of visits, promises, and follow-ups.</p></div>}
+        {loading && !messages.length ? <p className="otis-run__status text-sm">Opening conversation…</p> : !messages.length && !steps.length && <div className="otis-empty"><h2 className="otis-empty__title text-xl">What’s happening?</h2><p className="otis-empty__subtitle text-sm text-subtle mt-1">Keep track of visits, promises, and follow-ups.</p>{onPrefillStarter && <div className="otis-empty__starters" role="group" aria-label="Suggested prompts">{[{ label: 'Log a client update', prompt: 'Log a client update: ' }, { label: 'What needs attention?', prompt: 'What needs attention?' }, { label: 'Set up my daily brief', prompt: 'Set up my daily brief' }].map((item) => <button key={item.label} type="button" className="otis-records__chip text-xs" onClick={() => onPrefillStarter(item.prompt)}>{item.label}</button>)}</div>}</div>}
         {messages.map((message, index) => {
           const isMember = message.author_kind === 'member'; const author = message.author_user_id ? message.author_display_name ?? members[message.author_user_id] ?? 'Teammate' : 'Otis';
           const runId = message.run_id;
@@ -671,7 +704,7 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
           return <div key={message.client_message_id ?? message.id} className="otis-message-group" aria-live={historyFloor !== null && message.sequence < historyFloor ? 'off' : undefined}>
             {(index > 0 && dayKey(message.created_at) !== dayKey(messages[index - 1]!.created_at)) && <div className="otis-dayseparator text-xs"><span>{formatDay(message.created_at)}</span></div>}
             {firstAgent && <RunWork run={runData} steps={runSteps} activities={runActivities} onInspectAction={onInspectAction} onReply={onReply} onRetryRun={onRetryRun} onRetryQuestions={onRetryQuestions} questionsFailed={questionsFailed} hasAgentMessage={Boolean(message.content_text?.trim())}/>}
-            <article className={`otis-turn group otis-turn--${isMember ? 'member' : 'agent'}`} data-author-kind={message.author_kind}>
+            <article className={`otis-turn group otis-turn--${isMember ? 'member' : 'agent'}${highlightMessageId === message.id ? ' otis-turn--highlighted' : ''}`} data-author-kind={message.author_kind} data-message-id={message.id}>
               {isMember && message.author_user_id !== currentUserId && <div className="otis-turn__meta text-xs text-subtle">{author}</div>}
               <MessageBody message={message} />
               {!isMember && runId && docsByRun.get(runId)?.map(({ document, revision }) => (

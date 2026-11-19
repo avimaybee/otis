@@ -454,6 +454,9 @@ export const api = {
   activityStreamUrl: (workspaceId: string, chatId: string, after: number) =>
     `/api/workspaces/${workspaceId}/chats/${encodeURIComponent(chatId)}/activity?stream=sse&after=${after}`,
 
+  recordsStreamUrl: (workspaceId: string) =>
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/records?stream=sse`,
+
   getRecords: (
     workspaceId: string,
     query?: import('@otis/contracts').RecordsViewQuery,
@@ -489,6 +492,13 @@ export const api = {
       import('@otis/contracts').RecordsSaveResponse & {
         saved: boolean;
         affectedCount: number;
+        affected_values?: Array<{
+          row_ref: import('@otis/contracts').RecordRef;
+          column_id: string;
+          value: import('@otis/contracts').RecordValue;
+          display?: string;
+          version: string;
+        }>;
       }
     >(`/api/workspaces/${encodeURIComponent(workspaceId)}/records`, {
       method: 'POST',

@@ -1,5 +1,6 @@
 import { normalizeInteractionOccurredAt, type HistorySearchResponse, type SearchWorkspaceHistoryArgs, type WorkspaceMessageSource } from '@otis/contracts';
 import { ENTITY_FAMILY_SQL, familyBinds } from './entities/canonical.js';
+import { retrieveWorkspaceSources, type RetrievalEnv } from './retrieval/index.js';
 
 export class HistoryReadError extends Error {
   constructor(readonly code: 'invalid_argument' | 'invalid_cursor' | 'not_found' | 'index_changed', message: string) { super(message); }
@@ -12,7 +13,13 @@ function parse(value: string): Record<string, unknown> {
 const kindSql = `CASE WHEN cm.author_kind = 'member' THEN 'member' WHEN ar.executor_kind = 'system' THEN 'system' ELSE 'otis' END`;
 const nullable = (v: unknown) => v == null ? null : String(v);
 
-export async function searchWorkspaceHistory(db: D1Database, workspaceId: string, userId: string, args: SearchWorkspaceHistoryArgs): Promise<HistorySearchResponse> {
+export async function searchWorkspaceHistory(
+  db: D1Database,
+  workspaceId: string,
+  userId: string,
+  args: SearchWorkspaceHistoryArgs,
+  retrieval?: Partial<RetrievalEnv> & { vectorCache?: Map<string, number[]> },
+): Promise<HistorySearchResponse> {
   const terms = args.query?.match(/[\p{L}\p{N}]+/gu) ?? [];
   if (!terms.length || args.query.length > 500 || terms.length > 10) throw new HistoryReadError('invalid_argument', 'Use up to ten search words, and narrow by client, chat, author or dates.');
   const limit = args.limit ?? 20, mode = args.mode ?? 'relevance';
@@ -52,9 +59,60 @@ export async function searchWorkspaceHistory(db: D1Database, workspaceId: string
       snippet(chat_message_fts, 1, '', '', ' … ', 48) AS excerpt
       ${from} WHERE ${predicates.join(' AND ')} ORDER BY ${mode === 'relevance' ? 'bm25(chat_message_fts), cm.created_at DESC, cm.id DESC' : 'cm.created_at DESC, cm.id DESC'} LIMIT ?`)
     .bind(...prefixBinds, ...binds, limit + 1).all<Record<string, unknown>>()).results ?? [];
-  const items = found.slice(0, limit).map(r => ({ message_id: String(r.id), inbound_message_id: nullable(r.inbound_message_id), chat_id: String(r.chat_id), chat_title: nullable(r.chat_title), author_user_id: nullable(r.author_user_id), author_name: nullable(r.author_name), source_kind: r.source_kind as 'member' | 'otis' | 'system', recorded_at: String(r.created_at), sequence: Number(r.sequence), excerpt: String(r.excerpt), source_available: true }));
+  const items: HistorySearchResponse['items'] = found.slice(0, limit).map(r => ({ message_id: String(r.id), inbound_message_id: nullable(r.inbound_message_id), chat_id: String(r.chat_id), chat_title: nullable(r.chat_title), author_user_id: nullable(r.author_user_id), author_name: nullable(r.author_name), source_kind: r.source_kind as 'member' | 'otis' | 'system', recorded_at: String(r.created_at), sequence: Number(r.sequence), excerpt: String(r.excerpt), source_available: true }));
+  let semanticAdded = 0;
+  if (
+    mode === 'relevance' &&
+    !args.cursor &&
+    !args.entity_id &&
+    (!args.source_kind || args.source_kind === 'member') &&
+    (retrieval?.RETRIEVAL_INDEX || retrieval?.VECTORIZE_TEST_INDEX)
+  ) {
+    const sem = await retrieveWorkspaceSources(
+      { DB: db, ...retrieval },
+      {
+        workspaceId,
+        actorUserId: userId,
+        query: args.query,
+        kinds: ['message'],
+        limit: limit * 2,
+        vectorCache: retrieval.vectorCache,
+      },
+    ).catch(() => null);
+    if (sem) {
+      const seenMsgIds = new Set(items.map((i) => i.message_id));
+      for (const hit of sem.items) {
+        if (!hit.matchedBy.includes('semantic')) continue;
+        const msgId = hit.messageId || hit.sourceId;
+        if (seenMsgIds.has(msgId)) continue;
+        if (args.chat_id && hit.chatId !== args.chat_id) continue;
+        if (args.author_user_id && hit.authorUserId !== args.author_user_id) continue;
+        const recAt = hit.occurredAt ?? '';
+        if (start && recAt < start) continue;
+        if (end && recAt >= end) continue;
+        seenMsgIds.add(msgId);
+        semanticAdded++;
+        if (items.length < limit) {
+          const extra = hit.extra as { inbound_message_id?: string | null; sequence?: number } | undefined;
+          items.push({
+            message_id: msgId,
+            inbound_message_id: extra?.inbound_message_id ?? null,
+            chat_id: hit.chatId ?? '',
+            chat_title: hit.chatTitle ?? hit.title ?? null,
+            author_user_id: hit.authorUserId ?? null,
+            author_name: hit.authorName ?? null,
+            source_kind: 'member',
+            recorded_at: recAt,
+            sequence: Number(extra?.sequence ?? 0),
+            excerpt: hit.snippet,
+            source_available: true,
+          });
+        }
+      }
+    }
+  }
   const last = items.at(-1), hasMore = found.length > limit;
-  return { version: 1, items, total: Number(count.total), has_more: hasMore, next_cursor: hasMore && mode === 'chronological' && last ? encode({ v: 1, scope: fingerprint, upper: cursor?.upper ?? count.upper, backfill: index.after_rowid, at: last.recorded_at, id: last.message_id }) : null, coverage: { mode, bounded: true, index_complete: Boolean(index.complete) } };
+  return { version: 1, items, total: Number(count.total) + semanticAdded, has_more: hasMore, next_cursor: hasMore && mode === 'chronological' && last ? encode({ v: 1, scope: fingerprint, upper: cursor?.upper ?? count.upper, backfill: index.after_rowid, at: last.recorded_at, id: last.message_id }) : null, coverage: { mode, bounded: true, index_complete: Boolean(index.complete) } };
 }
 
 /** Bounded recovery work; message triggers index new writes in their original transaction. */
@@ -74,12 +132,14 @@ export async function readWorkspaceMessageSource(db: D1Database, workspaceId: st
   const row = await db.prepare(`SELECT cm.id, cm.chat_id, cm.sequence, cm.content_text AS text, cm.created_at, cm.channel,
     cm.author_user_id, u.display_name AS author_name FROM chat_messages cm LEFT JOIN users u ON u.id = cm.author_user_id
     WHERE cm.workspace_id = ? AND (cm.id = ? OR cm.inbound_message_id = ?)
-    AND EXISTS (SELECT 1 FROM workspace_users member WHERE member.workspace_id = cm.workspace_id AND member.user_id = ?) LIMIT 1`)
+    AND EXISTS (SELECT 1 FROM workspace_users member WHERE member.workspace_id = cm.workspace_id AND member.user_id = ?)
+    AND (cm.inbound_message_id IS NULL OR NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.workspace_id = cm.workspace_id AND s.source_message_id = cm.inbound_message_id)) LIMIT 1`)
     .bind(workspaceId, id, id, userId).first<Record<string, unknown>>();
   if (!row) {
     const inbound = await db.prepare(`SELECT mi.id, mi.chat_id, mi.user_id, mi.raw_payload, mi.created_at, mi.channel, u.display_name AS author_name
       FROM messages_in mi LEFT JOIN users u ON u.id = mi.user_id WHERE mi.workspace_id = ? AND mi.id = ?
-      AND EXISTS (SELECT 1 FROM workspace_users member WHERE member.workspace_id = mi.workspace_id AND member.user_id = ?)`)
+      AND EXISTS (SELECT 1 FROM workspace_users member WHERE member.workspace_id = mi.workspace_id AND member.user_id = ?)
+      AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.workspace_id = mi.workspace_id AND s.source_message_id = mi.id)`)
       .bind(workspaceId, id, userId).first<Record<string, unknown>>();
     if (!inbound) throw new HistoryReadError('not_found', 'The original source is unavailable in this workspace.');
     let payload: { text?: string } = {}; try { payload = JSON.parse(String(inbound.raw_payload ?? '{}')) as typeof payload; } catch { /* missing original content */ }

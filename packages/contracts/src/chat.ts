@@ -201,6 +201,17 @@ export interface RunActionSummary {
   created_at: string;
 }
 
+export interface RunUsageSummary {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  reasoning_tokens: number | null;
+  total_tokens: number | null;
+  rounds_count: number;
+  first_text_ms: number | null;
+  total_ms: number | null;
+}
+
 export interface RunDetailResponse {
   run: AgentRun;
   steps: RunStepSummary[];
@@ -210,6 +221,7 @@ export interface RunDetailResponse {
   /** Authoritative conversation status the UI may render directly. */
   status: RunStatus;
   sources?: MemorySourceReference[];
+  usage?: RunUsageSummary | null;
 }
 
 export interface MemorySourceReference { memory_id: string; label: string; provenance: 'stated' | 'inferred'; }
@@ -223,7 +235,7 @@ export interface RunBatchResponse {
   runs: RunDetailResponse[];
 }export interface MemorySourceResponse {
   memory: { id: string; content: string; provenance: 'stated' | 'inferred'; status: string; observed_at: string };
-  source: { chat_id: string | null; author_name: string | null; text: string | null; created_at: string; channel: string } | null;
+  source: { message_id?: string | null; chat_id: string | null; author_name: string | null; text: string | null; created_at: string; channel: string } | null;
 }
 
 // --- Action detail, undo preview and undo commit ---

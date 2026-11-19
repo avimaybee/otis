@@ -12,7 +12,6 @@
     "@fontsource-variable/bricolage-grotesque": "^5.3.0",
     "@fontsource-variable/geist-mono": "^5.3.0",
     "@fontsource-variable/instrument-sans": "^5.3.0",
-    "@glideapps/glide-data-grid": "6.0.4-alpha24",
     "@otis/commands": "workspace:*",
     "@otis/contracts": "workspace:*",
     "@otis/design": "workspace:*",

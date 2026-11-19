@@ -5,6 +5,7 @@
  */
 
 import { listAvailableModels, PRODUCTION_REGISTRY, renderSystemPrompt, type CapabilityState, type DynamicPromptContext } from '@otis/agent';
+import { extractQueryTerms, retrieveWorkspaceSources, type RetrievalEnv } from '../retrieval/index.js';
 
 export interface TurnContextParams {
   workspaceId: string;
@@ -23,6 +24,9 @@ export interface TurnContextParams {
   currentModelKey?: string | null;
   /** Persisted effort label for the current model, if any. */
   currentEffortLabel?: string | null;
+  /** Optional R19 retrieval environment (Vectorize + Gemini embeddings) & run-local query vector cache. */
+  retrievalEnv?: Partial<RetrievalEnv>;
+  vectorCache?: Map<string, number[]>;
 }
 
 export interface ActiveNoteExcerpt {
@@ -116,6 +120,31 @@ export async function getTurnContext(
   // tombstones filter inside the note queries (NOT EXISTS over the indexed
   // suppression key), so no full suppression-ID pull is needed.
   const suppressionClause = `AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.workspace_id = memory_entries.workspace_id AND s.target_memory_id = memory_entries.id)`;
+  const mentionTerms = sourceText ? extractQueryTerms(sourceText, 8) : [];
+  const escapeLike = (s: string) => s.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  const termLikes = mentionTerms.map((term) => `%${escapeLike(term)}%`);
+  const entityCandidateStmt = mentionTerms.length > 0
+    ? db
+        .prepare(
+          `SELECT id, name FROM entities
+           WHERE workspace_id = ?
+             AND NOT EXISTS (SELECT 1 FROM entity_redirects r WHERE r.workspace_id = entities.workspace_id AND r.source_entity_id = entities.id)
+             AND (${mentionTerms.map(() => `LOWER(name) LIKE ? ESCAPE '\\'`).join(' OR ')})
+           LIMIT 25`,
+        )
+        .bind(workspaceId, ...termLikes)
+    : db.prepare(`SELECT id, name FROM entities WHERE 1 = 0`);
+  const aliasCandidateStmt = mentionTerms.length > 0
+    ? db
+        .prepare(
+          `SELECT entity_id, alias FROM entity_aliases
+           WHERE workspace_id = ?
+             AND (${mentionTerms.map(() => `LOWER(alias) LIKE ? ESCAPE '\\'`).join(' OR ')})
+           LIMIT 25`,
+        )
+        .bind(workspaceId, ...termLikes)
+    : db.prepare(`SELECT entity_id, alias FROM entity_aliases WHERE 1 = 0`);
+
   const wave = await db.batch([
     db.prepare(`SELECT name, business_revision FROM workspaces WHERE id = ?`).bind(workspaceId),
     db.prepare(
@@ -140,7 +169,7 @@ export async function getTurnContext(
        WHERE workspace_id = ? AND scope = 'member_in_workspace' AND subject_id = ? AND status = 'active' ${suppressionClause}
        ORDER BY observed_at DESC LIMIT ?`,
     ).bind(workspaceId, actorUserId, limitNotes),
-    db.prepare(`SELECT id, name FROM entities WHERE workspace_id = ?`).bind(workspaceId),
+    entityCandidateStmt,
     db.prepare(
       `SELECT scope, subject_key, summary_text, source_manifest_json, built_from_revision
        FROM memory_summaries
@@ -156,11 +185,7 @@ export async function getTurnContext(
     db.prepare(
       `SELECT provider, status FROM provider_credentials WHERE workspace_id = ? AND provider IN ('gemini', 'opencode_go', 'groq')`
     ).bind(workspaceId),
-    // Alias index for mention matching below: bounded by construction so a
-    // workspace with heavy rename history cannot bloat the turn.
-    db.prepare(
-      `SELECT entity_id, alias FROM entity_aliases WHERE workspace_id = ? LIMIT 200`
-    ).bind(workspaceId),
+    aliasCandidateStmt,
     // Workspace roster for member identity: who is talking and who can be
     // mentioned. One bounded read in the same roundtrip; display names only.
     db.prepare(
@@ -344,6 +369,23 @@ export async function getTurnContext(
   // characters, so a two-letter alias cannot claim every sentence).
   const MAX_ENTITY_MATCHES = 5;
   const ENTITY_NOTES_EACH = 5;
+  const semanticEntityNames = new Map<string, string>();
+  const semanticResults =
+    sourceText && (params.retrievalEnv?.RETRIEVAL_INDEX || params.retrievalEnv?.VECTORIZE_TEST_INDEX)
+      ? await retrieveWorkspaceSources(
+          { DB: db, ...params.retrievalEnv },
+          {
+            workspaceId,
+            actorUserId,
+            query: sourceText,
+            kinds: ['memory', 'entity'],
+            limit: 10,
+            vectorCache: params.vectorCache,
+            budgetMs: 1200,
+          },
+        ).catch(() => null)
+      : null;
+
   if (sourceText) {
     const entities = (rowsAt(5) as { id: string; name: string }[]);
     const aliases = (rowsAt(9) as { entity_id: string; alias: string }[]);
@@ -356,18 +398,32 @@ export async function getTurnContext(
       seen.add(id);
       matched.push({ id });
     };
-    for (const ent of entities) {
-      if (matched.length >= MAX_ENTITY_MATCHES) break;
-      if (ent.name && lowerText.includes(ent.name.toLowerCase())) {
-        consider(ent.id);
+
+    const nameMatches = entities
+      .filter((ent) => ent.name && lowerText.includes(ent.name.toLowerCase()))
+      .map((ent) => ({ id: ent.id, pos: lowerText.indexOf(ent.name.toLowerCase()) }))
+      .sort((a, b) => a.pos - b.pos);
+    for (const m of nameMatches) {
+      consider(m.id);
+    }
+
+    const aliasMatches = (aliases ?? [])
+      .filter((row) => row.alias && row.alias.trim().length >= 3 && lowerText.includes(row.alias.toLowerCase()))
+      .map((row) => ({ id: row.entity_id, pos: lowerText.indexOf(row.alias.toLowerCase()) }))
+      .sort((a, b) => a.pos - b.pos);
+    for (const m of aliasMatches) {
+      consider(m.id);
+    }
+
+    if (semanticResults && matched.length < MAX_ENTITY_MATCHES) {
+      for (const hit of semanticResults.items) {
+        if (hit.sourceKind === 'entity' && hit.entityId) {
+          semanticEntityNames.set(hit.entityId, hit.entityName || hit.title);
+          consider(hit.entityId);
+        }
       }
     }
-    for (const row of aliases ?? []) {
-      if (matched.length >= MAX_ENTITY_MATCHES) break;
-      if (row.alias && row.alias.trim().length >= 3 && lowerText.includes(row.alias.toLowerCase())) {
-        consider(row.entity_id);
-      }
-    }
+
     if (matched.length > 0) {
       const placeholders = matched.map(() => '?').join(', ');
       const values: unknown[] = [workspaceId, ...matched.map((ent) => ent.id)];
@@ -444,6 +500,33 @@ export async function getTurnContext(
         // Safe graceful degradation: malformed query or index availability does not break answering
         console.warn('FTS memory search fallback:', ftsErr);
       }
+    }
+  }
+
+  if (semanticResults) {
+    for (const hit of semanticResults.items) {
+      if (hit.sourceKind !== 'memory' || !hit.matchedBy.includes('semantic')) continue;
+      if (candidateNotesMap.has(hit.sourceId)) {
+        ftsHitIds.add(hit.sourceId);
+        continue;
+      }
+      const extra = hit.extra as {
+        scope?: 'workspace' | 'entity' | 'member_in_workspace';
+        category?: string;
+        content?: string;
+        business_revision?: number;
+      } | undefined;
+      if (!extra?.content || !extra.scope) continue;
+      ftsHitIds.add(hit.sourceId);
+      candidateNotesMap.set(hit.sourceId, {
+        id: hit.sourceId,
+        scope: extra.scope,
+        subjectId: hit.entityId ?? null,
+        category: extra.category ?? 'other_context',
+        content: extra.content,
+        observedAt: hit.occurredAt ?? new Date().toISOString(),
+        businessRevision: Number(extra.business_revision ?? 0),
+      });
     }
   }
 
@@ -594,11 +677,31 @@ export async function getTurnContext(
     // If briefs table does not exist or fails, degrade gracefully
   }
 
-  // Entity display names for note attribution: the workspace's entities were
-  // fetched in the first wave, so no extra roundtrip is needed.
-  const entityNames = new Map<string, string>(
-    ((rowsAt(5) as { id: string; name: string }[]) ?? []).map((ent) => [ent.id, ent.name]),
-  );
+  // Entity display names for note attribution: combine bounded candidates from wave 1
+  // and fetch only missing subject IDs among the included activeNotes.
+  const entityNames = new Map<string, string>([
+    ...((rowsAt(5) as { id: string; name: string }[]) ?? []).map((ent): [string, string] => [ent.id, ent.name]),
+    ...semanticEntityNames.entries(),
+  ]);
+  const missingSubjectIds = [
+    ...new Set(
+      activeNotes
+        .filter((n) => n.scope === 'entity' && n.subjectId && !entityNames.has(n.subjectId))
+        .map((n) => n.subjectId!),
+    ),
+  ].slice(0, 30);
+  if (missingSubjectIds.length > 0) {
+    const ph = missingSubjectIds.map(() => '?').join(', ');
+    const fetchedNames = (
+      await db
+        .prepare(`SELECT id, name FROM entities WHERE workspace_id = ? AND id IN (${ph})`)
+        .bind(workspaceId, ...missingSubjectIds)
+        .all<{ id: string; name: string }>()
+    ).results ?? [];
+    for (const row of fetchedNames) {
+      entityNames.set(row.id, row.name);
+    }
+  }
 
   const dynamicContext: DynamicPromptContext = {
     workspaceName,

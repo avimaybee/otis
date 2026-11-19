@@ -18,6 +18,7 @@ import {
   DEFAULT_COMMAND_HANDLERS,
 } from '@otis/ledger';
 import { resumeRun } from '../actor/dispatch.js';
+import { dirtyRetrievalSourceStatement } from '../retrieval/index.js';
 import { createChat } from './repository.js';
 import {
   answerCallbackQuery,
@@ -312,6 +313,7 @@ export async function handleTelegramCallbackQuery(
     }
 
     const minId = `min_${crypto.randomUUID()}`;
+    const clarifyChatMsgId = `msg_${crypto.randomUUID()}`;
     const envelope = JSON.stringify({
       update: JSON.parse(input.persistedPayload),
       telegram: { result: 'accepted', callback_query_id: callbackQueryId, clarification_id: clarificationId, text: answerValue },
@@ -347,9 +349,21 @@ export async function handleTelegramCallbackQuery(
              SELECT ?, ?, ?, ?, 'member', 'telegram', ?, NULL, ?, NULL, ?, COALESCE(MAX(sequence), 0) + 1, ?, ? FROM chat_messages WHERE chat_id = ?`,
           )
           .bind(
-            `msg_${crypto.randomUUID()}`, workspaceId, chatId, userId, minId,
+            clarifyChatMsgId, workspaceId, chatId, userId, minId,
             answerValue, clar.run_id, input.now, input.now, chatId,
           ),
+        ...(answerValue.trim().length > 0 && !answerValue.trim().startsWith('/')
+          ? [
+              dirtyRetrievalSourceStatement(db, {
+                workspaceId,
+                sourceKind: 'message',
+                sourceId: clarifyChatMsgId,
+                ownerUserId: userId,
+                chatId,
+                sourceUpdatedAt: input.now,
+              }),
+            ]
+          : []),
         db
           .prepare(`UPDATE chats SET activity_cursor = activity_cursor + 1, last_activity_at = ?, updated_at = ? WHERE id = ?`)
           .bind(input.now, input.now, chatId),

@@ -654,8 +654,8 @@ describe('targeted hydration scales with touched rows, not workspace size', () =
     // workspace. Field writes load entity + requested fields only.
     expect(largeCounted.counts()).toEqual(smallCounted.counts());
     // Structural proof: one read batch (fields, contact and redirect hints)
-    // plus one commit batch, independent of workspace size.
-    expect(smallCounted.counts()).toEqual({ prepares: 16, batches: 2 });
+    // plus one commit batch (+1 batched retrieval_sources dirty upsert), independent of workspace size.
+    expect(smallCounted.counts()).toEqual({ prepares: 17, batches: 2 });
 
     const explainCases: { sql: string; binds: string[] }[] = [
       {

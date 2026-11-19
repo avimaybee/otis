@@ -2,6 +2,8 @@ import { describe, it, expect, beforeAll } from 'vitest';
 import { env } from 'cloudflare:test';
 import { applyMigrations } from './migrations.js';
 import { executeAgentTool } from '../src/agent/repository.js';
+import { liveChatBus } from '../src/chat/liveBus.js';
+import { readRecordsPage } from '../src/records/read.js';
 import { acceptWebMessage, createChat } from '../src/inbox/repository.js';
 import {
   executeLedgerCommand,
@@ -331,5 +333,65 @@ describe('R16 Slice E live equals rebuild after agent writes', () => {
     const liveLists = [...(live.recordsLists?.keys() ?? [])].filter((k) => !builtIn.has(String(k).split(':').pop()));
     const rebuiltLists = [...(rebuilt.recordsLists?.keys() ?? [])].filter((k) => !builtIn.has(String(k).split(':').pop()));
     expect(rebuiltLists.sort()).toEqual(liveLists.sort());
+  });
+
+  it('supports shorthand currency edits in edit_records and notifies liveChatBus on mutating activity', async () => {
+    const events: Array<{ source: string; requires_refresh: boolean }> = [];
+    const unsubscribe = liveChatBus.subscribeRecords(WS, (evt) => {
+      events.push({ source: evt.source, requires_refresh: evt.requires_refresh });
+    });
+    try {
+      const saved = await tool('edit_records', {
+        list_id: 'products',
+        operations: [
+          {
+            op: 'row.create', op_id: 'op_agent_sh',
+            row_ref: { kind: 'custom', id: 'row_shorthand_agent' }, list_id: 'products',
+            initial_values: { qty: 2 },
+          },
+          {
+            op: 'cell.set', op_id: 'op_agent_sh_p',
+            row_ref: { kind: 'custom', id: 'row_shorthand_agent' }, column_id: 'price',
+            value: '€3,500',
+          },
+        ],
+      }, 'act_recagent_sh1');
+      expect(saved.status).toBe('applied');
+
+      const page = await tool('query', {
+        resource: 'records',
+        filters: { list_id: 'products' },
+        limit: 10,
+      }, 'act_recagent_sh2');
+      expect(page.status).toBe('applied');
+      const products = (page.data as { lists: Array<{ id: string; rows: Array<{ id: string; cells: Record<string, string>; record_cells?: Record<string, { value: unknown }> }> }> }).lists
+        .find((l) => l.id === 'products')!;
+      const row = products.rows.find((r) => r.id === 'row_shorthand_agent')!;
+      expect(row.cells['price']).toBe('3500 EUR (offered)');
+      expect(row.cells['price']).not.toContain('{');
+      expect(row.record_cells?.['price']?.value).toEqual({ amount: 350000, currency: 'EUR', role: 'offered' });
+      expect(row.record_cells?.['total']?.value).toEqual({ amount: 700000, currency: 'EUR' });
+
+      const sortedPage = await readRecordsPage(env.DB, WS, {
+        list: 'products',
+        limit: 10,
+        search: '',
+        sortParam: 'price:desc',
+      });
+      expect(sortedPage.lists.find((l) => l.id === 'products')!.rows[0]!.id).toBe('row_shorthand_agent');
+
+      liveChatBus.broadcast(WS, CHAT, {
+        name: 'activity',
+        id: 99,
+        data: {
+          type: 'step_finished',
+          created_at: new Date().toISOString(),
+          payload: { tool_name: 'edit_records', status: 'succeeded' },
+        },
+      });
+      expect(events).toEqual([{ source: 'agent', requires_refresh: true }]);
+    } finally {
+      unsubscribe();
+    }
   });
 });

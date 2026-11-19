@@ -5,7 +5,7 @@
  * receive events directly in RAM as the agent generates them.
  */
 
-import type { StreamEventName } from '@otis/contracts';
+import type { RecordsStreamChangeEvent, StreamEventName } from '@otis/contracts';
 
 export interface ChatStreamEvent {
   name: StreamEventName;
@@ -14,9 +14,38 @@ export interface ChatStreamEvent {
 }
 
 export type ChatEventListener = (event: ChatStreamEvent) => void;
+export type ChatCatchUpListener = () => void;
+export type RecordsChangeListener = (event: RecordsStreamChangeEvent) => void;
+
+const MUTATING_RECORDS_TOOLS: ReadonlySet<string> = new Set([
+  'create_entity',
+  'rename_entity',
+  'delete_entity',
+  'merge_entities',
+  'set_field',
+  'set_fields',
+  'change_contact',
+  'log_event',
+  'revise_interaction',
+  'remove_interaction',
+  'create_task',
+  'update_task',
+  'complete_task',
+  'snooze_task',
+  'record_draft',
+  'mark_message_sent',
+  'edit_records',
+  'records_batch',
+  'undo',
+  'remember_fact',
+  'forget_fact',
+  'set_reminder_rule',
+]);
 
 class LiveChatBus {
   private listeners = new Map<string, Set<ChatEventListener>>();
+  private catchUpListeners = new Map<string, Set<ChatCatchUpListener>>();
+  private recordsListeners = new Map<string, Set<RecordsChangeListener>>();
 
   subscribe(workspaceId: string, chatId: string, listener: ChatEventListener): () => void {
     const key = `${workspaceId}:${chatId}`;
@@ -38,6 +67,73 @@ class LiveChatBus {
     };
   }
 
+  subscribeCatchUp(workspaceId: string, chatId: string, listener: ChatCatchUpListener): () => void {
+    const key = `${workspaceId}:${chatId}`;
+    let set = this.catchUpListeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.catchUpListeners.set(key, set);
+    }
+    set.add(listener);
+
+    return () => {
+      const current = this.catchUpListeners.get(key);
+      if (current) {
+        current.delete(listener);
+        if (current.size === 0) {
+          this.catchUpListeners.delete(key);
+        }
+      }
+    };
+  }
+
+  subscribeRecords(workspaceId: string, listener: RecordsChangeListener): () => void {
+    let set = this.recordsListeners.get(workspaceId);
+    if (!set) {
+      set = new Set();
+      this.recordsListeners.set(workspaceId, set);
+    }
+    set.add(listener);
+
+    return () => {
+      const current = this.recordsListeners.get(workspaceId);
+      if (current) {
+        current.delete(listener);
+        if (current.size === 0) {
+          this.recordsListeners.delete(workspaceId);
+        }
+      }
+    };
+  }
+
+  publishRecordsChange(workspaceId: string, event: RecordsStreamChangeEvent): void {
+    const set = this.recordsListeners.get(workspaceId);
+    if (!set) return;
+    for (const listener of set) {
+      try {
+        listener(event);
+      } catch {
+        // Individual listener failures must not abort publication to others.
+      }
+    }
+  }
+
+  recordsListenerCount(workspaceId: string): number {
+    return this.recordsListeners.get(workspaceId)?.size ?? 0;
+  }
+
+  requestCatchUp(workspaceId: string, chatId: string): void {
+    const set = this.catchUpListeners.get(`${workspaceId}:${chatId}`);
+    if (!set) return;
+    for (const listener of set) {
+      try {
+        listener();
+      } catch {
+        // Individual listener failures must not abort others.
+      }
+    }
+  }
+
   broadcast(workspaceId: string, chatId: string, event: ChatStreamEvent): void {
     const key = `${workspaceId}:${chatId}`;
     const set = this.listeners.get(key);
@@ -48,6 +144,25 @@ class LiveChatBus {
         } catch {
           // Individual listener failures must not abort publication to others.
         }
+      }
+    }
+
+    if (this.recordsListeners.has(workspaceId) && event.name === 'activity' && event.data && typeof event.data === 'object') {
+      const item = event.data as { type?: unknown; payload?: unknown; created_at?: unknown };
+      const activityType = item.type;
+      const payload = item.payload && typeof item.payload === 'object' ? (item.payload as Record<string, unknown>) : null;
+      const isMutatingStep = activityType === 'step_finished'
+        && payload?.['status'] === 'succeeded'
+        && MUTATING_RECORDS_TOOLS.has(String(payload['tool_name'] ?? ''));
+      const isActionChange = activityType === 'action_applied' || activityType === 'action_reverted';
+      if (isMutatingStep || isActionChange) {
+        this.publishRecordsChange(workspaceId, {
+          workspace_id: workspaceId,
+          revision: 0,
+          source: isActionChange ? 'workspace_mutation' : 'agent',
+          requires_refresh: true,
+          occurred_at: typeof item.created_at === 'string' ? item.created_at : new Date().toISOString(),
+        });
       }
     }
   }

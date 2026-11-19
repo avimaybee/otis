@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useCallback, type KeyboardEvent } from 'react';
 import type { RecordColumn, RecordRow, DirtyCellState } from './types.js';
+import { formatCellDisplay } from './gridCore.js';
 import { StatusPill } from '../StatusPill.js';
 import { Button } from '../ui/button.js';
 import {
@@ -67,12 +68,12 @@ export function RecordsTable({
     }
   };
 
-  const getEffectiveValue = (row: RecordRow, columnId: string): string => {
-    const dirtyKey = `${row.id}:${columnId}`;
+  const getEffectiveValue = (row: RecordRow, col: RecordColumn): string => {
+    const dirtyKey = `${row.id}:${col.id}`;
     if (dirtyCells[dirtyKey]) {
       return dirtyCells[dirtyKey].currentValue;
     }
-    return row.cells[columnId] ?? '';
+    return formatCellDisplay(col, row.cells[col.id] ?? '', row.record_cells?.[col.id]?.value);
   };
 
   const isCellDirty = (rowId: string, columnId: string): boolean => {
@@ -85,7 +86,7 @@ export function RecordsTable({
     if (!row || !col) return;
     if (col.type === 'calculation') return; // Calculations are read-only
     setEditingCell([rowIndex, colIndex]);
-    setEditValue(getEffectiveValue(row, col.id));
+    setEditValue(getEffectiveValue(row, col));
   }, [rows, columns, dirtyCells]);
 
   const commitEditing = useCallback(() => {
@@ -334,7 +335,7 @@ export function RecordsTable({
                   {columns.map((col, colIdx) => {
                     const isFocused = selectedCell?.[0] === rowIdx && selectedCell?.[1] === colIdx;
                     const isEditing = editingCell?.[0] === rowIdx && editingCell?.[1] === colIdx;
-                    const val = getEffectiveValue(row, col.id);
+                    const val = getEffectiveValue(row, col);
                     const dirty = isCellDirty(row.id, col.id);
                     // Overdue only for real calendar dates, compared at day
                     // precision; arbitrary text never counts as overdue.

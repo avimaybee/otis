@@ -13,6 +13,7 @@ import type {
 } from '@otis/contracts';
 import { DOMAIN_BOUNDS, IMAGE_BOUNDS, DOCUMENT_BOUNDS, STEERING_BOUNDS, validateRecordsContext } from '@otis/contracts';
 import { sha256 } from '@otis/identity';
+import { dirtyRetrievalSourceStatement } from '../retrieval/index.js';
 import { PRODUCTION_REGISTRY } from '@otis/agent';
 import { resolveModelForChat, resolveVoiceRouteForWorkspace, type PlatformKeys } from '../providers/service.js';
 import {
@@ -1023,6 +1024,17 @@ export async function acceptWebMessage(
           nowIso: now,
         }),
       ]) : []),
+
+      ...(params.command?.presentation !== 'control' && text.trim().length > 0 && !text.trim().startsWith('/') ? [
+        dirtyRetrievalSourceStatement(db, {
+          workspaceId: params.workspaceId,
+          sourceKind: 'message',
+          sourceId: chatMessageId,
+          ownerUserId: params.userId,
+          chatId: params.chatId,
+          sourceUpdatedAt: now,
+        }),
+      ] : []),
 
       db
         .prepare(

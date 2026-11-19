@@ -94,6 +94,14 @@ export interface DurableAgentProgress {
    * run: a second text-only answer completes normally instead of looping.
    */
   correctionSteerSent?: boolean;
+  /** Usage reported by the final text-only round; tool rounds store usage in completedRounds. */
+  finalUsage?: ProviderUsage | null;
+  /** Non-sensitive run execution timing (milliseconds). */
+  timing?: {
+    startedAtMs?: number;
+    firstTextMs?: number;
+    completedAtMs?: number;
+  };
   pendingClarification?: {
     question: string;
     intendedOperation: string;

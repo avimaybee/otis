@@ -437,6 +437,8 @@ const WORKSPACE_ERASURE_TABLES = [
   'records_rows',
   'records_list_columns',
   'records_lists',
+  'retrieval_chunks',
+  'retrieval_sources',
 ];
 
 /**
@@ -588,6 +590,18 @@ export async function deleteWorkspace(
     ...(masterTables.has('records_rows') ? [db.prepare(`DELETE FROM records_rows WHERE workspace_id = ?`).bind(wid)] : []),
     ...(masterTables.has('records_list_columns') ? [db.prepare(`DELETE FROM records_list_columns WHERE workspace_id = ?`).bind(wid)] : []),
     ...(masterTables.has('records_lists') ? [db.prepare(`DELETE FROM records_lists WHERE workspace_id = ?`).bind(wid)] : []),
+    ...(masterTables.has('retrieval_extra_fts') ? [db.prepare(`DELETE FROM retrieval_extra_fts WHERE scope_token = 'w' || hex(?)`).bind(wid)] : []),
+    ...(masterTables.has('retrieval_vector_cleanups') && masterTables.has('retrieval_chunks')
+      ? [db.prepare(
+        `INSERT INTO retrieval_vector_cleanups (id, workspace_id, vector_ids_json, attempts, created_at, updated_at)
+         SELECT ?, ?, json_group_array(vector_id), 0, ?, ?
+         FROM retrieval_chunks
+         WHERE workspace_id = ? AND state IN ('submitted', 'active', 'retiring')
+         HAVING COUNT(*) > 0`,
+      ).bind(`rvc_${erasureId}`, wid, nowIso, nowIso, wid)]
+      : []),
+    ...(masterTables.has('retrieval_chunks') ? [db.prepare(`DELETE FROM retrieval_chunks WHERE workspace_id = ?`).bind(wid)] : []),
+    ...(masterTables.has('retrieval_sources') ? [db.prepare(`DELETE FROM retrieval_sources WHERE workspace_id = ?`).bind(wid)] : []),
     db.prepare(`DELETE FROM message_image_attachments WHERE workspace_id = ?`).bind(wid),
     db.prepare(`DELETE FROM media_transcriptions WHERE workspace_id = ?`).bind(wid),
     // The R2 cleanup intent is captured inside this same atomic batch,
