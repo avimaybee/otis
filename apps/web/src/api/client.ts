@@ -155,16 +155,22 @@ export const api = {
       `/api/workspaces/${encodeURIComponent(workspaceId)}/search?q=${encodeURIComponent(query)}&limit=${limit}`,
       { signal },
     ),
-  duplicates: (workspaceId: string, signal?: AbortSignal) =>
+  duplicates: (workspaceId: string, signal?: AbortSignal, entityId?: string) =>
     request<{
       candidates: Array<{
         entity_a: { id: string; name: string; kind?: string | null; status?: string | null; company?: string | null };
         entity_b: { id: string; name: string; kind?: string | null; status?: string | null; company?: string | null };
         similarity: number;
         reason: string;
+        evidence_kind?: 'phone' | 'email' | 'name';
       }>;
       total_candidates: number;
-    }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/duplicates`, { signal }),
+      scanned_entities?: number;
+      truncated?: boolean;
+    }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/duplicates${entityId ? `?entity_id=${encodeURIComponent(entityId)}` : ''}`,
+      { signal },
+    ),
   uploadDocument: (workspace: string, file: File, uploadId: string, userId: string) => {
     let contentType = file.type;
     if (!contentType || contentType === 'application/octet-stream') {
@@ -278,7 +284,7 @@ export const api = {
     }),
 
   executeCommand: (workspaceId: string, chatId: string, clientMessageId: string, text: string, expectedUserId?: string) =>
-    request<AcceptMessageResponse>(`/api/workspaces/${workspaceId}/chats/${chatId}/commands`, {
+    request<AcceptMessageResponse & { brief_items?: import('@otis/contracts').TodayBriefItemDTO[] }>(`/api/workspaces/${workspaceId}/chats/${chatId}/commands`, {
       method: 'POST',
       headers: expectedUserId ? { 'x-expected-user-id': expectedUserId } : undefined,
       body: JSON.stringify({ client_message_id: clientMessageId, text, presentation: 'control' }),
@@ -505,4 +511,62 @@ export const api = {
       body: JSON.stringify(payload),
       signal,
     }),
+
+  updateRecordsPresence: (
+    workspaceId: string,
+    payload: { list_id?: string; row_id?: string | null; column_id?: string | null; editing?: boolean; leaving?: boolean },
+  ) =>
+    request<{ ok: boolean }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/records/presence`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  markDraftSent: (workspaceId: string, draftId: string, operationId?: string) =>
+    request<import('@otis/contracts').CommandResult>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/drafts/${encodeURIComponent(draftId)}/mark-sent`,
+      {
+        method: 'POST',
+        body: JSON.stringify(operationId ? { operation_id: operationId } : {}),
+      },
+    ),
+
+  taskQuickAction: (
+    workspaceId: string,
+    taskId: string,
+    payload: { action: 'done' | 'reopen' | 'snooze'; snooze_until?: string; operation_id?: string },
+  ) =>
+    request<import('@otis/contracts').CommandResult>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/tasks/${encodeURIComponent(taskId)}/quick-action`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  listWorkspaceMemory: (
+    workspaceId: string,
+    options?: { scope?: string; q?: string },
+    signal?: AbortSignal,
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.scope) params.set('scope', options.scope);
+    if (options?.q) params.set('q', options.q);
+    const qs = params.toString();
+    return request<import('@otis/contracts').WorkspaceMemoryListResponse>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/memory${qs ? `?${qs}` : ''}`,
+      signal ? { signal } : undefined,
+    );
+  },
+
+  workspaceMemoryAction: (
+    workspaceId: string,
+    payload: { command: 'remember_context' | 'forget_memory'; args: Record<string, unknown>; operation_id?: string; expected_revision?: number },
+  ) =>
+    request<import('@otis/contracts').CommandResult>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/memory/actions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 };

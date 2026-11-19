@@ -212,6 +212,63 @@ export interface RunUsageSummary {
   total_ms: number | null;
 }
 
+export interface RunDraftSummary {
+  draft_id: string;
+  action_id: string;
+  channel: string;
+  recipient_address: string | null;
+  language: string | null;
+  content_text: string;
+  entity_id: string | null;
+  entity_name: string | null;
+  status: 'draft' | 'member_confirmed_sent';
+  sent_at: string | null;
+}
+
+export interface RunEvidenceReference {
+  kind: 'entity' | 'message' | 'document' | 'memory';
+  id: string;
+  label: string;
+  entity_id?: string | null;
+  chat_id?: string | null;
+  message_id?: string | null;
+  document_id?: string | null;
+  provenance?: 'stated' | 'inferred';
+}
+
+export interface TodayBriefItemDTO {
+  position: number;
+  title: string;
+  reason: string;
+  category: string;
+  due_date: string | null;
+  task_id: string | null;
+  entity_id: string | null;
+  entity_name: string | null;
+}
+
+export interface WorkspaceMemoryItem {
+  id: string;
+  scope: 'workspace' | 'entity' | 'member_in_workspace';
+  subject_id: string | null;
+  subject_name: string | null;
+  category: string;
+  content: string;
+  provenance: 'stated' | 'inferred';
+  author_user_id: string | null;
+  author_name: string | null;
+  source_message_id: string | null;
+  source_chat_id: string | null;
+  observed_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceMemoryListResponse {
+  items: WorkspaceMemoryItem[];
+  total: number;
+  as_of_business_revision: number;
+}
+
 export interface RunDetailResponse {
   run: AgentRun;
   steps: RunStepSummary[];
@@ -221,6 +278,8 @@ export interface RunDetailResponse {
   /** Authoritative conversation status the UI may render directly. */
   status: RunStatus;
   sources?: MemorySourceReference[];
+  references?: RunEvidenceReference[];
+  drafts?: RunDraftSummary[];
   usage?: RunUsageSummary | null;
 }
 

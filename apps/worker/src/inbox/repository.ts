@@ -120,7 +120,16 @@ export function generateChatTitle(firstMessageText: string): string {
     .trim();
   if (!cleaned) return 'New conversation';
   const firstSentence = cleaned.split(/[\n.?!]/)[0]?.trim() || cleaned;
-  const words = firstSentence.split(/\s+/).filter(Boolean);
+  // Strip lightweight greeting/filler prefixes when substantive text follows so
+  // sidebar rows read like topics ("Thirteen Auras quote") instead of "Hey otis...".
+  const stripped = firstSentence
+    .replace(
+      /^(?:(?:hey|hi|hello|yo|salut|buna|bună|szia)\s+(?:otis[\s,:-]*)?|(?:otis[\s,:-]+)|(?:quick\s+(?:update|note|check)[\s,:-]+)|(?:log\s+a\s+client\s+update[\s,:-]+)|(?:can\s+you\s+|could\s+you\s+|please\s+))/i,
+      '',
+    )
+    .trim();
+  const base = stripped.length >= 4 ? stripped : firstSentence;
+  const words = base.split(/\s+/).filter(Boolean);
   let title = words.slice(0, 6).join(' ');
   if (title.length > 50) {
     title = title.slice(0, 47).trim() + '…';
@@ -352,7 +361,18 @@ export async function listChats(
   } = {},
 ): Promise<ChatListResponse> {
   const limit = Math.min(options.limit || 25, 100);
-  let query = `SELECT id, workspace_id, author_user_id, (SELECT display_name FROM users WHERE users.id = chats.author_user_id) AS author_display_name, title, model_override, thinking_override_json, is_archived, activity_cursor, created_at, updated_at, last_activity_at
+  let query = `SELECT id, workspace_id, author_user_id,
+                      (SELECT display_name FROM users WHERE users.id = chats.author_user_id) AS author_display_name,
+                      title, model_override, thinking_override_json, is_archived, activity_cursor, created_at, updated_at, last_activity_at,
+                      EXISTS (
+                        SELECT 1 FROM pending_clarifications pc
+                        WHERE pc.workspace_id = chats.workspace_id AND pc.chat_id = chats.id AND pc.status = 'pending'
+                      ) AS has_pending_question,
+                      EXISTS (
+                        SELECT 1 FROM agent_runs ar
+                        WHERE ar.workspace_id = chats.workspace_id AND ar.chat_id = chats.id AND ar.status IN ('queued', 'running')
+                      ) AS has_active_run,
+                      (SELECT m.channel FROM chat_messages m WHERE m.workspace_id = chats.workspace_id AND m.chat_id = chats.id ORDER BY m.sequence ASC LIMIT 1) AS first_channel
                FROM chats WHERE workspace_id = ?`;
   const binds: (string | number)[] = [workspaceId];
 
@@ -415,6 +435,11 @@ export async function listChats(
       created_at: String(row['created_at']),
       updated_at: String(row['updated_at']),
       last_activity_at: String(row['last_activity_at']),
+      ...(Number(row['has_pending_question']) > 0 ? { has_pending_question: true } : {}),
+      ...(Number(row['has_active_run']) > 0 ? { has_active_run: true } : {}),
+      ...(row['first_channel'] === 'telegram' || row['first_channel'] === 'web'
+        ? { channel: row['first_channel'] as 'web' | 'telegram' }
+        : {}),
     };
   });
 

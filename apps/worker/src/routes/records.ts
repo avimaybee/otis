@@ -32,6 +32,7 @@ import type {
   RecordRef,
   RecordRow,
   RecordsConflictDetail,
+  RecordsPresenceEntry,
   RecordsResponse,
   RecordsSaveRequest,
   RecordsSaveResponse,
@@ -106,6 +107,7 @@ export function createRecordsStream(db: D1Database, options: RecordsStreamOption
     membershipValid: false,
   };
   let unsubscribeRecords: (() => void) | undefined;
+  let unsubscribePresence: (() => void) | undefined;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
   const stream = new ReadableStream<Uint8Array>({
@@ -116,6 +118,8 @@ export function createRecordsStream(db: D1Database, options: RecordsStreamOption
         closed = true;
         if (heartbeatTimer) clearInterval(heartbeatTimer);
         unsubscribeRecords?.();
+        unsubscribePresence?.();
+        liveChatBus.removeRecordsPresence(options.workspaceId, options.userId);
       };
 
       const isMember = await verifyRecordsStreamMembership(db, options, sessionCache, now());
@@ -142,6 +146,15 @@ export function createRecordsStream(db: D1Database, options: RecordsStreamOption
         }
       });
 
+      unsubscribePresence = liveChatBus.subscribeRecordsPresence(options.workspaceId, (presenceEvent) => {
+        if (closed || initializing) return;
+        try {
+          controller.enqueue(formatRecordsSseEvent('records_presence', presenceEvent));
+        } catch {
+          cleanup();
+        }
+      });
+
       const wsMeta = await getWorkspaceRevision(db, options.workspaceId);
       currentRevision = wsMeta?.business_revision ?? 0;
       initializing = false;
@@ -158,6 +171,16 @@ export function createRecordsStream(db: D1Database, options: RecordsStreamOption
           occurred_at: new Date(now()).toISOString(),
         }),
       );
+
+      const currentPeers = liveChatBus.getRecordsPresence(options.workspaceId);
+      if (currentPeers.length > 0) {
+        controller.enqueue(
+          formatRecordsSseEvent('records_presence', {
+            workspace_id: options.workspaceId,
+            peers: currentPeers,
+          }),
+        );
+      }
 
       for (const queued of buffered) {
         if (queued.revision === 0 || queued.revision > currentRevision) {
@@ -203,6 +226,8 @@ export function createRecordsStream(db: D1Database, options: RecordsStreamOption
       closed = true;
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       unsubscribeRecords?.();
+      unsubscribePresence?.();
+      liveChatBus.removeRecordsPresence(options.workspaceId, options.userId);
     },
   });
 
@@ -779,4 +804,61 @@ export async function handleSaveRecords(
   return jsonSuccess(responsePayload, 200, {
     'x-request-id': requestId,
   });
+}
+
+/**
+ * Ephemeral soft multiplayer presence for "Your information" (0 D1 writes).
+ * Broadcasts active cell focus/editing state through WorkspaceActor DO RAM.
+ */
+export async function handleUpdateRecordsPresence(
+  request: Request,
+  env: Env,
+  workspaceId: string,
+  requestId: string,
+  ctx?: ExecutionContext,
+): Promise<Response> {
+  const scope = await requireWorkspaceScope(request, env.DB, workspaceId, requestId, { csrf: true });
+  if (scope instanceof Response) return scope;
+
+  const parsed = await readJsonBody(request);
+  const body = parsed.ok ? parsed.body : {};
+  const listId = typeof body.list_id === 'string' && body.list_id.trim() ? body.list_id.trim().slice(0, 128) : '';
+  const leaving = body.leaving === true || !listId;
+
+  if (leaving) {
+    liveChatBus.removeRecordsPresence(workspaceId, scope.user.id);
+    if (env.WORKSPACE_ACTOR) {
+      const stub = env.WORKSPACE_ACTOR.get(env.WORKSPACE_ACTOR.idFromName(workspaceId));
+      const p = stub.fetch(new Request('https://workspace-actor.internal/records-presence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'records_presence', workspace_id: workspaceId, remove_user_id: scope.user.id }),
+      })).catch(() => undefined);
+      if (ctx) ctx.waitUntil(p); else await p;
+    }
+    return jsonSuccess({ ok: true }, 200, { 'x-request-id': requestId });
+  }
+
+  const entry: RecordsPresenceEntry = {
+    user_id: scope.user.id,
+    display_name: scope.user.display_name || scope.user.email || 'Teammate',
+    list_id: listId,
+    row_id: typeof body.row_id === 'string' && body.row_id.trim() ? body.row_id.trim().slice(0, 128) : null,
+    column_id: typeof body.column_id === 'string' && body.column_id.trim() ? body.column_id.trim().slice(0, 128) : null,
+    editing: body.editing === true,
+    updated_at: new Date().toISOString(),
+  };
+
+  liveChatBus.updateRecordsPresence(workspaceId, entry);
+  if (env.WORKSPACE_ACTOR) {
+    const stub = env.WORKSPACE_ACTOR.get(env.WORKSPACE_ACTOR.idFromName(workspaceId));
+    const p = stub.fetch(new Request('https://workspace-actor.internal/records-presence', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'records_presence', workspace_id: workspaceId, entry }),
+    })).catch(() => undefined);
+    if (ctx) ctx.waitUntil(p); else await p;
+  }
+
+  return jsonSuccess({ ok: true, peers: liveChatBus.getRecordsPresence(workspaceId) }, 200, { 'x-request-id': requestId });
 }

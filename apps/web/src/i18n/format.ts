@@ -14,6 +14,8 @@
  * No currency is invented for a value that lacks one.
  */
 
+import { quoteMajorUnits } from '@otis/contracts';
+
 const SUPPORTED_APP_LANGUAGES = ['ro', 'hu', 'en'] as const;
 export type AppLanguage = (typeof SUPPORTED_APP_LANGUAGES)[number];
 
@@ -142,4 +144,82 @@ export function formatMoney(amount: number, currency?: string | null, locale?: s
   try {
     return cachedNumber(`money|${activeLocale}|${currency}`, () => new Intl.NumberFormat(activeLocale, { style: 'currency', currency })).format(amount);
   } catch { return `${amount} ${currency}`; }
+}
+
+/**
+ * Human-readable relative/local timestamp ("Today 14:20", "Yesterday", "Oct 12")
+ * in the viewer's locale and zone, avoiding noisy raw toLocaleString() dumps.
+ */
+export function formatRelativeDateTime(iso: string | null | undefined, locale?: string, timeZone?: string): string {
+  const date = toDate(iso);
+  if (!date) return iso ? String(iso) : '';
+  const now = new Date();
+  const targetDay = dayKeyInZone(date.toISOString(), timeZone);
+  const todayKey = dayKeyInZone(now.toISOString(), timeZone);
+  const clock = formatClockTime(date.toISOString(), locale, timeZone);
+  if (targetDay && todayKey && targetDay === todayKey) {
+    return clock ? `Today · ${clock}` : 'Today';
+  }
+  const yesterday = new Date(now.getTime() - 86_400_000);
+  const yesterdayKey = dayKeyInZone(yesterday.toISOString(), timeZone);
+  if (targetDay && yesterdayKey && targetDay === yesterdayKey) {
+    return clock ? `Yesterday · ${clock}` : 'Yesterday';
+  }
+  const day = formatDayLabel(date.toISOString(), locale, timeZone);
+  return day && clock ? `${day} · ${clock}` : (day || date.toISOString().slice(0, 10));
+}
+
+/**
+ * Timezone-aware local-date overdue check for open tasks/records.
+ * Compares YYYY-MM-DD against the viewer's local calendar date (never UTC slice).
+ */
+export function isLocalDateOverdue(
+  value: string | null | undefined,
+  status?: string | null,
+  timeZone?: string,
+): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  const isoDayMatch = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed);
+  if (!isoDayMatch) return false;
+  const lowered = (status ?? '').trim().toLowerCase();
+  if (lowered === 'done' || lowered === 'completed' || lowered === 'cancelled' || lowered === 'won' || lowered === 'lost') {
+    return false;
+  }
+  const todayKey = dayKeyInZone(new Date().toISOString(), timeZone);
+  if (!todayKey) return false;
+  return isoDayMatch[1]! < todayKey;
+}
+
+/** Formats arbitrary structured values cleanly without dumping raw JSON strings. */
+export function formatStructuredValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return 'Unknown';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) {
+    const parts = value.map(formatStructuredValue).filter((s) => s && s !== 'Unknown');
+    return parts.length > 0 ? parts.join(', ') : 'Unknown';
+  }
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj['currency'] === 'string' && typeof obj['amount'] === 'number') {
+      const code = String(obj['currency']).toUpperCase();
+      const major = Number(quoteMajorUnits(obj['amount'], code));
+      const role = typeof obj['role'] === 'string' ? ` (${obj['role']})` : '';
+      return `${formatMoney(Number.isFinite(major) ? major : obj['amount'], code)}${role}`;
+    }
+    if (typeof obj['local_date'] === 'string') {
+      return obj['timezone'] ? `${obj['local_date']} (${obj['timezone']})` : String(obj['local_date']);
+    }
+    if (typeof obj['at'] === 'string') {
+      return formatRelativeDateTime(String(obj['at']));
+    }
+    const summary = Object.entries(obj)
+      .filter(([k, v]) => v !== null && v !== undefined && v !== '' && !/(^id$|_id$)/.test(k))
+      .slice(0, 4)
+      .map(([k, v]) => `${k.replaceAll('_', ' ')}: ${typeof v === 'object' ? formatStructuredValue(v) : String(v)}`)
+      .join(' · ');
+    return summary || 'Saved detail';
+  }
+  return String(value);
 }

@@ -5,7 +5,12 @@
  * receive events directly in RAM as the agent generates them.
  */
 
-import type { RecordsStreamChangeEvent, StreamEventName } from '@otis/contracts';
+import type {
+  RecordsPresenceEntry,
+  RecordsStreamChangeEvent,
+  RecordsStreamPresenceEvent,
+  StreamEventName,
+} from '@otis/contracts';
 
 export interface ChatStreamEvent {
   name: StreamEventName;
@@ -16,6 +21,9 @@ export interface ChatStreamEvent {
 export type ChatEventListener = (event: ChatStreamEvent) => void;
 export type ChatCatchUpListener = () => void;
 export type RecordsChangeListener = (event: RecordsStreamChangeEvent) => void;
+export type RecordsPresenceListener = (event: RecordsStreamPresenceEvent) => void;
+
+const PRESENCE_TTL_MS = 35_000;
 
 const MUTATING_RECORDS_TOOLS: ReadonlySet<string> = new Set([
   'create_entity',
@@ -46,6 +54,8 @@ class LiveChatBus {
   private listeners = new Map<string, Set<ChatEventListener>>();
   private catchUpListeners = new Map<string, Set<ChatCatchUpListener>>();
   private recordsListeners = new Map<string, Set<RecordsChangeListener>>();
+  private recordsPresenceListeners = new Map<string, Set<RecordsPresenceListener>>();
+  private recordsPresence = new Map<string, Map<string, { entry: RecordsPresenceEntry; expiresAt: number }>>();
 
   subscribe(workspaceId: string, chatId: string, listener: ChatEventListener): () => void {
     const key = `${workspaceId}:${chatId}`;
@@ -120,6 +130,74 @@ class LiveChatBus {
 
   recordsListenerCount(workspaceId: string): number {
     return this.recordsListeners.get(workspaceId)?.size ?? 0;
+  }
+
+  subscribeRecordsPresence(workspaceId: string, listener: RecordsPresenceListener): () => void {
+    let set = this.recordsPresenceListeners.get(workspaceId);
+    if (!set) {
+      set = new Set();
+      this.recordsPresenceListeners.set(workspaceId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.recordsPresenceListeners.get(workspaceId);
+      if (current) {
+        current.delete(listener);
+        if (current.size === 0) {
+          this.recordsPresenceListeners.delete(workspaceId);
+        }
+      }
+    };
+  }
+
+  getRecordsPresence(workspaceId: string): RecordsPresenceEntry[] {
+    const map = this.recordsPresence.get(workspaceId);
+    if (!map) return [];
+    const now = Date.now();
+    const peers: RecordsPresenceEntry[] = [];
+    for (const [userId, rec] of map) {
+      if (rec.expiresAt <= now) {
+        map.delete(userId);
+      } else {
+        peers.push(rec.entry);
+      }
+    }
+    if (map.size === 0) this.recordsPresence.delete(workspaceId);
+    return peers;
+  }
+
+  updateRecordsPresence(workspaceId: string, entry: RecordsPresenceEntry): void {
+    let map = this.recordsPresence.get(workspaceId);
+    if (!map) {
+      map = new Map();
+      this.recordsPresence.set(workspaceId, map);
+    }
+    map.set(entry.user_id, { entry, expiresAt: Date.now() + PRESENCE_TTL_MS });
+    this.broadcastPresence(workspaceId);
+  }
+
+  removeRecordsPresence(workspaceId: string, userId: string): void {
+    const map = this.recordsPresence.get(workspaceId);
+    if (!map || !map.has(userId)) return;
+    map.delete(userId);
+    if (map.size === 0) this.recordsPresence.delete(workspaceId);
+    this.broadcastPresence(workspaceId);
+  }
+
+  private broadcastPresence(workspaceId: string): void {
+    const set = this.recordsPresenceListeners.get(workspaceId);
+    if (!set || set.size === 0) return;
+    const event: RecordsStreamPresenceEvent = {
+      workspace_id: workspaceId,
+      peers: this.getRecordsPresence(workspaceId),
+    };
+    for (const listener of set) {
+      try {
+        listener(event);
+      } catch {
+        // Individual listener failures must not abort publication to others.
+      }
+    }
   }
 
   requestCatchUp(workspaceId: string, chatId: string): void {

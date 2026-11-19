@@ -205,7 +205,22 @@ export interface RecordsConflictDetail {
   updated_at?: string | null;
 }
 
-export type RecordsStreamEventName = 'ready' | 'records_changed' | 'membership_revoked' | 'heartbeat';
+export type RecordsStreamEventName = 'ready' | 'records_changed' | 'records_presence' | 'membership_revoked' | 'heartbeat';
+
+export interface RecordsPresenceEntry {
+  user_id: string;
+  display_name: string;
+  list_id: string;
+  row_id: string | null;
+  column_id: string | null;
+  editing: boolean;
+  updated_at: string;
+}
+
+export interface RecordsStreamPresenceEvent {
+  workspace_id: string;
+  peers: RecordsPresenceEntry[];
+}
 
 export interface RecordsStreamAffectedValue {
   row_ref: RecordRef;

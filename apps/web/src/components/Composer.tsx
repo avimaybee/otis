@@ -100,6 +100,7 @@ export interface ComposerProps {
   images?: ImageComposerConfig;
   documents?: DocumentComposerConfig;
   modelsError?: string; onRetryModels?: () => void;
+  onRecallLastMessage?: () => string | null;
   onCommand?: (text: string) => Promise<boolean>;
   onStop?: () => Promise<void>;
   onSend: (
@@ -110,7 +111,7 @@ export interface ComposerProps {
 }
 export interface SuggestionItem { name: string; label?: string; summary: string; insert: string; hasSubmenu?: boolean; }
 export function Composer({ disabled, disabledReason, running, commands, models = [], workspaces = [],
-  placeholder = 'Message Otis', draftKey, draftValue, controlPending, modelReady = true, modelsLoading = false, voice, images, documents, modelsError, onRetryModels, onCommand, onStop, onSend }: ComposerProps) {
+  placeholder = 'Message Otis', draftKey, draftValue, controlPending, modelReady = true, modelsLoading = false, voice, images, documents, modelsError, onRetryModels, onRecallLastMessage, onCommand, onStop, onSend }: ComposerProps) {
   const id = useId();
   const input = useRef<HTMLTextAreaElement>(null);
   const sendingRef = useRef(false);
@@ -150,6 +151,8 @@ export function Composer({ disabled, disabledReason, running, commands, models =
   const [docAttachments, setDocAttachments] = useState<DocumentAttachment[]>([]);
   const docAttachmentsRef = useRef<DocumentAttachment[]>([]);
   const [announcement, setAnnouncement] = useState('');
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
   const [pasteUndoSnapshot, setPasteUndoSnapshot] = useState<{
     draft: string;
     selectionStart: number;
@@ -214,11 +217,19 @@ export function Composer({ disabled, disabledReason, running, commands, models =
   const validateDocFile = (file: File): { valid: boolean; message: string } => {
     const lower = file.name.toLowerCase();
     const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf';
-    const isTxt = lower.endsWith('.txt') || file.type === 'text/plain';
+    const isTxt =
+      lower.endsWith('.txt') ||
+      lower.endsWith('.csv') ||
+      lower.endsWith('.tsv') ||
+      lower.endsWith('.vcf') ||
+      file.type === 'text/plain' ||
+      file.type === 'text/csv' ||
+      file.type === 'text/tab-separated-values' ||
+      file.type === 'text/vcard';
     const isMd = lower.endsWith('.md') || file.type === 'text/markdown';
 
     if (!isPdf && !isTxt && !isMd) {
-      return { valid: false, message: 'Only PDF, text, and Markdown files are supported.' };
+      return { valid: false, message: 'Only PDF, text, Markdown, CSV, TSV, and vCard files are supported.' };
     }
     if (isPdf && file.size > DOCUMENT_BOUNDS.MAX_DOCUMENT_BYTES) {
       return { valid: false, message: 'PDF files must be 20 MiB or smaller.' };
@@ -566,6 +577,20 @@ export function Composer({ disabled, disabledReason, running, commands, models =
     setAnnouncement('Long text attached as a file. You can add instructions and send.');
   };
 
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (disabled || sending) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    if (!dragActive) setDragActive(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (disabled || sending) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  };
+
   const handleDragOver = (e: React.DragEvent) => {
     if (disabled || sending) return;
     e.preventDefault();
@@ -574,6 +599,8 @@ export function Composer({ disabled, disabledReason, running, commands, models =
   const handleDrop = (e: React.DragEvent) => {
     if (disabled || sending) return;
     e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
     const droppedFiles = Array.from(e.dataTransfer.files);
     if (!droppedFiles.length) return;
     const imageFiles: File[] = [];
@@ -821,7 +848,21 @@ export function Composer({ disabled, disabledReason, running, commands, models =
         {suggestions.map((row, rowIndex) => <CommandItem key={row.name} id={`${id}-option-${rowIndex}`} value={row.insert} disabled={controlPending} onSelect={() => void select(rowIndex)}><span>{row.label}</span>{row.summary && <small className="text-xs">{row.summary}</small>}</CommandItem>)}
       </CommandList>
     </Command>}
-    <div className="otis-composer__field flex flex-col gap-2" onDragOver={handleDragOver} onDrop={handleDrop}>
+    <div
+      className={`otis-composer__field relative flex flex-col gap-2${dragActive ? ' rounded-2xl ring-2 ring-highlight' : ''}`}
+      onDragEnter={handleDragEnter}
+      onDragLeave={handleDragLeave}
+      onDragOver={handleDragOver}
+      onDrop={handleDrop}
+    >
+      {dragActive && (
+        <div
+          className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-2xl border border-highlight bg-card text-sm font-medium text-foreground"
+          role="status"
+        >
+          Drop photos or files to attach
+        </div>
+      )}
       {imageController.attachments.length > 0 && (
         <div className="otis-composer__attachments flex gap-2 overflow-x-auto" role="list" aria-label="Attached photos">
           {imageController.attachments.map(attachment => (
@@ -933,6 +974,14 @@ export function Composer({ disabled, disabledReason, running, commands, models =
                 if (event.key === 'Escape') { event.preventDefault(); setDismissed(true); return; }
                 if (event.key === 'Tab' || event.key === 'Enter') { event.preventDefault(); void select(activeIndex); return; }
               }
+              if (event.key === 'ArrowUp' && value === '' && onRecallLastMessage) {
+                const recalled = onRecallLastMessage();
+                if (recalled) {
+                  event.preventDefault();
+                  commitDraft(recalled);
+                  return;
+                }
+              }
               if (event.key === 'Enter' && desktop && !event.shiftKey) { event.preventDefault(); void submit(); }
             }} />
           <div className="col-start-1 row-start-2 flex min-h-5 min-w-0 items-center">
@@ -1023,7 +1072,7 @@ export function Composer({ disabled, disabledReason, running, commands, models =
               <input
                 ref={docFileInput}
                 type="file"
-                accept="application/pdf,text/plain,text/markdown,.pdf,.txt,.md"
+                accept="application/pdf,text/plain,text/markdown,text/csv,text/tab-separated-values,text/vcard,.pdf,.txt,.md,.csv,.tsv,.vcf"
                 multiple
                 className="otis-visually-hidden"
                 aria-hidden="true"

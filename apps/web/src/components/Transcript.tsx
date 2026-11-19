@@ -1,11 +1,11 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useStickToBottom } from 'use-stick-to-bottom';
-import type { ChatMessage, PublicActivity, RunDetailResponse } from '@otis/contracts';
+import type { ChatMessage, PublicActivity, RunDetailResponse, RunDraftSummary, RunEvidenceReference } from '@otis/contracts';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { markdownComponents } from './MarkdownTable.js';
 import { toast } from 'sonner';
-import { ChevronDownIcon, CheckIcon, AlertCircleIcon, UndoIcon, TerminalIcon, FileTextIcon, SearchDocIcon, CopyIcon, ArrowDownIcon, PencilIcon } from './icons.js';
+import { ChevronDownIcon, CheckIcon, AlertCircleIcon, UndoIcon, TerminalIcon, FileTextIcon, SearchDocIcon, CopyIcon, ArrowDownIcon, PencilIcon, ReplyIcon, MessageIcon, MailIcon, ExternalLinkIcon, UserIcon } from './icons.js';
 import { Button } from './ui/button.js';
 import { ThinkingDisclosure } from './Thinking.js';
 import { VoiceMessagePlayer } from './VoiceMessagePlayer.js';
@@ -440,6 +440,184 @@ const MessageBody = memo(function MessageBody({ message }: { message: ChatMessag
   }
   return <div className="otis-turn__body text-base text-foreground"><Markdown remarkPlugins={[remarkGfm]} components={markdownComponents} skipHtml disallowedElements={['img']}>{message.content_text}</Markdown></div>;
 });
+function channelLabel(channel: string): string {
+  const normalized = channel.toLowerCase();
+  if (normalized === 'whatsapp') return 'WhatsApp';
+  if (normalized === 'email') return 'Email';
+  if (normalized === 'sms') return 'SMS';
+  return 'Draft';
+}
+
+function OutwardDraftCard({
+  draft,
+  onMarkSent,
+  onTweak,
+}: {
+  draft: RunDraftSummary;
+  onMarkSent?: (draftId: string) => Promise<void> | void;
+  onTweak?: (prompt: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [marking, setMarking] = useState(false);
+  const [markedSent, setMarkedSent] = useState(draft.status === 'member_confirmed_sent');
+  const isSent = draft.status === 'member_confirmed_sent' || markedSent;
+  const normalizedChannel = (draft.channel || 'whatsapp').toLowerCase();
+  const targetAddress = draft.recipient_address?.trim() ?? '';
+  const targetLabel = draft.entity_name?.trim() || targetAddress;
+  const digits = targetAddress.replace(/[^\d+]/g, '').replace(/^\+/, '');
+  const validPhone = /^\d{7,15}$/.test(digits) ? digits : null;
+  const body = draft.content_text;
+
+  const handleCopyDraft = async () => {
+    try {
+      await navigator.clipboard.writeText(body);
+      setCopied(true);
+      toast('Draft copied (not marked sent)');
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      toast.error('Could not copy draft');
+    }
+  };
+
+  const handleMarkSent = async () => {
+    if (!onMarkSent || marking || isSent) return;
+    setMarking(true);
+    try {
+      await onMarkSent(draft.draft_id);
+      setMarkedSent(true);
+    } finally {
+      setMarking(false);
+    }
+  };
+
+  const externalHref =
+    normalizedChannel === 'email'
+      ? `mailto:${encodeURIComponent(targetAddress)}?body=${encodeURIComponent(body)}`
+      : normalizedChannel === 'sms'
+        ? `sms:${validPhone ? `+${validPhone}` : ''}?body=${encodeURIComponent(body)}`
+        : validPhone
+          ? `https://wa.me/${validPhone}?text=${encodeURIComponent(body)}`
+          : `https://wa.me/?text=${encodeURIComponent(body)}`;
+
+  const externalLabel =
+    normalizedChannel === 'email'
+      ? 'Open Email'
+      : normalizedChannel === 'sms'
+        ? 'Open SMS'
+        : 'Open WhatsApp';
+
+  return (
+    <section
+      aria-label={`${channelLabel(draft.channel)} draft`}
+      className="mt-3 rounded-xl border border-border bg-card p-3 space-y-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 min-w-0">
+          {normalizedChannel === 'email' ? <MailIcon size={14} /> : <MessageIcon size={14} />}
+          <span className="font-medium text-foreground">{channelLabel(draft.channel)} draft</span>
+          {targetLabel && <span className="truncate">· To {targetLabel}</span>}
+        </div>
+        <span className="rounded-full border border-border bg-muted px-2 py-1 text-xs text-foreground">
+          {isSent ? 'Marked sent' : 'Draft only'}
+        </span>
+      </div>
+      <p className="whitespace-pre-wrap break-words text-sm text-foreground">{body}</p>
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Button variant="outline" size="xs" type="button" onClick={() => void handleCopyDraft()}>
+          {copied ? <CheckIcon /> : <CopyIcon />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </Button>
+        <a
+          href={externalHref}
+          target={normalizedChannel === 'email' || normalizedChannel === 'sms' ? undefined : '_blank'}
+          rel={normalizedChannel === 'email' || normalizedChannel === 'sms' ? undefined : 'noopener noreferrer'}
+          className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-xs text-foreground hover:bg-accent"
+        >
+          <ExternalLinkIcon size={12} />
+          <span>{externalLabel}</span>
+        </a>
+        {onTweak && (
+          <Button
+            variant="ghost"
+            size="xs"
+            type="button"
+            onClick={() => onTweak(`Tweak the ${channelLabel(draft.channel)} draft${targetLabel ? ` for ${targetLabel}` : ''}: `)}
+          >
+            Tweak
+          </Button>
+        )}
+        {onMarkSent && !isSent && (
+          <Button
+            variant="ghost"
+            size="xs"
+            type="button"
+            disabled={marking}
+            onClick={() => void handleMarkSent()}
+          >
+            <CheckIcon />
+            <span>{marking ? 'Marking…' : 'Mark as sent'}</span>
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ReferenceChips({
+  references,
+  sourceIds,
+  onOpenClient,
+  onOpenMessage,
+  onOpenDocument,
+  onInspectSource,
+}: {
+  references: RunEvidenceReference[];
+  sourceIds: Set<string>;
+  onOpenClient?: (entityId: string) => void;
+  onOpenMessage?: (messageId: string) => void;
+  onOpenDocument?: (mediaId: string, label: string) => void;
+  onInspectSource?: (id: string) => void;
+}) {
+  const visible = references.filter((ref) => {
+    if (ref.kind === 'memory' && sourceIds.has(ref.id)) return false;
+    if (ref.kind === 'entity') return Boolean(onOpenClient);
+    if (ref.kind === 'message') return Boolean(onOpenMessage || onInspectSource);
+    if (ref.kind === 'document') return Boolean(onOpenDocument);
+    if (ref.kind === 'memory') return Boolean(onInspectSource);
+    return false;
+  });
+  if (visible.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-1" aria-label="Referenced records">
+      {visible.map((ref) => {
+        const handleClick = () => {
+          if (ref.kind === 'entity') onOpenClient?.(ref.id);
+          else if (ref.kind === 'message') (onOpenMessage ?? onInspectSource)?.(ref.id);
+          else if (ref.kind === 'document') onOpenDocument?.(ref.id, ref.label);
+          else if (ref.kind === 'memory') onInspectSource?.(ref.id);
+        };
+        return (
+          <button
+            key={`${ref.kind}:${ref.id}`}
+            type="button"
+            onClick={handleClick}
+            className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+          >
+            {ref.kind === 'entity' ? (
+              <UserIcon size={12} />
+            ) : ref.kind === 'document' ? (
+              <FileTextIcon size={12} />
+            ) : (
+              <SearchDocIcon size={12} />
+            )}
+            <span className="truncate max-w-44">{ref.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export interface TranscriptProps {
   messages: ChatMessage[]; members: Record<string, string>; currentUserId: string; run?: RunDetailResponse | null; runs?: Record<string, RunDetailResponse>;
   activities?: PublicActivity[]; steps: WorkingStep[]; pendingUnread?: number; onJumpToLatest?: () => void; onInspectAction: (id: string) => void;
@@ -468,8 +646,16 @@ export interface TranscriptProps {
   highlightMessageId?: string | null;
   onHighlightCleared?: () => void;
   onPrefillStarter?: (text: string) => void;
+  onQuoteMessage?: (text: string) => void;
+  onOpenClient?: (entityId: string) => void;
+  onOpenMessage?: (messageId: string) => void;
+  onOpenDocument?: (mediaId: string, label: string) => void;
+  onMarkDraftSent?: (draftId: string) => Promise<void> | void;
+  isBrandNewWorkspace?: boolean;
+  onOpenRecords?: () => void;
+  onOpenSettings?: () => void;
 }
-export function Transcript({ messages, members, currentUserId, steps, run, runs = {}, activities = [], transients = {}, pendingUnread = 0, onJumpToLatest, onInspectAction, onReply, onRetryRun, onRetryQuestions, questionsFailed = false, onInspectSource, onEditMessage, loading, hasOlder, loadingOlder, onLoadOlder, delivery = {}, onRetryMessage, onDiscardMessage, olderError = null, followSignal = 0, positionKey = '', workspaceId, chatId, highlightMessageId = null, onHighlightCleared, onPrefillStarter }: TranscriptProps) {
+export function Transcript({ messages, members, currentUserId, steps, run, runs = {}, activities = [], transients = {}, pendingUnread = 0, onJumpToLatest, onInspectAction, onReply, onRetryRun, onRetryQuestions, questionsFailed = false, onInspectSource, onEditMessage, loading, hasOlder, loadingOlder, onLoadOlder, delivery = {}, onRetryMessage, onDiscardMessage, olderError = null, followSignal = 0, positionKey = '', workspaceId, chatId, highlightMessageId = null, onHighlightCleared, onPrefillStarter, onQuoteMessage, onOpenClient, onOpenMessage, onOpenDocument, onMarkDraftSent, isBrandNewWorkspace = false, onOpenRecords, onOpenSettings }: TranscriptProps) {
   // Sole follow/release/Jump owner. Instant adjustments only: no animated
   // token-driven scrolling, so reduced motion is honored by construction.
   // Native overflow-anchor (default) owns prepend/in-place anchoring; no
@@ -685,7 +871,68 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
     <div className="otis-transcript flex-1 overflow-y-auto" ref={scrollRef} tabIndex={0} role="log" aria-label="Conversation" aria-live="polite" aria-busy={busy}>
       <div ref={contentRef} className={`otis-transcript__inner mx-auto flex w-full max-w-[760px] flex-col gap-4 px-4 py-4${!messages.length ? ' otis-transcript__inner--empty' : ''}`}>
         {hasOlder && <Button variant="ghost" size="sm" className="otis-load-older" type="button" disabled={loadingOlder} onClick={() => onLoadOlder?.()}>{olderError ?? (loadingOlder ? 'Loading…' : 'Load earlier messages')}</Button>}
-        {loading && !messages.length ? <p className="otis-run__status text-sm">Opening conversation…</p> : !messages.length && !steps.length && <div className="otis-empty"><h2 className="otis-empty__title text-xl">What’s happening?</h2><p className="otis-empty__subtitle text-sm text-subtle mt-1">Keep track of visits, promises, and follow-ups.</p>{onPrefillStarter && <div className="otis-empty__starters" role="group" aria-label="Suggested prompts">{[{ label: 'Log a client update', prompt: 'Log a client update: ' }, { label: 'What needs attention?', prompt: 'What needs attention?' }, { label: 'Set up my daily brief', prompt: 'Set up my daily brief' }].map((item) => <button key={item.label} type="button" className="otis-records__chip text-xs" onClick={() => onPrefillStarter(item.prompt)}>{item.label}</button>)}</div>}</div>}
+        {loading && !messages.length ? <p className="otis-run__status text-sm">Opening conversation…</p> : !messages.length && !steps.length && (
+          <div className="otis-empty">
+            <h2 className="otis-empty__title text-xl">What’s happening?</h2>
+            <p className="otis-empty__subtitle text-sm text-subtle mt-1">Keep track of visits, promises, and follow-ups.</p>
+            {isBrandNewWorkspace ? (
+              <div className="mt-4 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2" role="group" aria-label="Get started">
+                {onPrefillStarter && (
+                  <button
+                    type="button"
+                    className="rounded-xl border border-border bg-card p-3 text-left hover:bg-accent cursor-pointer"
+                    onClick={() => onPrefillStarter('Log a client update: ')}
+                  >
+                    <p className="text-sm font-medium text-foreground">Log a client update</p>
+                    <p className="mt-1 text-xs text-muted-foreground">Type or record a quick visit, call, or quote.</p>
+                  </button>
+                )}
+                {onPrefillStarter && (
+                  <button
+                    type="button"
+                    className="rounded-xl border border-border bg-card p-3 text-left hover:bg-accent cursor-pointer"
+                    onClick={() => onPrefillStarter('What needs attention?')}
+                  >
+                    <p className="text-sm font-medium text-foreground">What needs attention?</p>
+                    <p className="mt-1 text-xs text-muted-foreground">Review due follow-ups and open threads.</p>
+                  </button>
+                )}
+                {onOpenRecords && (
+                  <button
+                    type="button"
+                    className="rounded-xl border border-border bg-card p-3 text-left hover:bg-accent cursor-pointer"
+                    onClick={onOpenRecords}
+                  >
+                    <p className="text-sm font-medium text-foreground">Open table or import CSV</p>
+                    <p className="mt-1 text-xs text-muted-foreground">Bring in existing leads or edit in Your information.</p>
+                  </button>
+                )}
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    className="rounded-xl border border-border bg-card p-3 text-left hover:bg-accent cursor-pointer"
+                    onClick={onOpenSettings}
+                  >
+                    <p className="text-sm font-medium text-foreground">Connect Telegram</p>
+                    <p className="mt-1 text-xs text-muted-foreground">Forward messages or send voice notes on the go.</p>
+                  </button>
+                )}
+              </div>
+            ) : onPrefillStarter && (
+              <div className="otis-empty__starters" role="group" aria-label="Suggested prompts">
+                {[
+                  { label: 'Log a client update', prompt: 'Log a client update: ' },
+                  { label: 'What needs attention?', prompt: 'What needs attention?' },
+                  { label: 'Set up my daily brief', prompt: 'Set up my daily brief' },
+                ].map((item) => (
+                  <button key={item.label} type="button" className="otis-records__chip text-xs" onClick={() => onPrefillStarter(item.prompt)}>
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {messages.map((message, index) => {
           const isMember = message.author_kind === 'member'; const author = message.author_user_id ? message.author_display_name ?? members[message.author_user_id] ?? 'Teammate' : 'Otis';
           const runId = message.run_id;
@@ -715,6 +962,28 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
                   revision={revision}
                 />
               ))}
+              {!isMember && runData?.drafts?.length ? (
+                <div className="space-y-2">
+                  {runData.drafts.map((draft) => (
+                    <OutwardDraftCard
+                      key={draft.draft_id}
+                      draft={draft}
+                      onMarkSent={onMarkDraftSent}
+                      onTweak={onPrefillStarter}
+                    />
+                  ))}
+                </div>
+              ) : null}
+              {!isMember && runData?.references?.length ? (
+                <ReferenceChips
+                  references={runData.references}
+                  sourceIds={new Set((runData.sources ?? []).map((s) => s.memory_id))}
+                  onOpenClient={onOpenClient}
+                  onOpenMessage={onOpenMessage}
+                  onOpenDocument={onOpenDocument}
+                  onInspectSource={onInspectSource}
+                />
+              ) : null}
               {!isMember && runData?.actions?.length ? (
                 <div className="otis-outcome mt-2 flex items-center gap-2 text-xs text-subtle" role="status">
                   <CheckIcon />
@@ -769,6 +1038,19 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
                     ))}
                   </div>
                 ) : null}
+                {message.content_text && onQuoteMessage && (
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    type="button"
+                    className="otis-msg-action text-muted-foreground hover:text-foreground"
+                    aria-label="Quote and ask Otis"
+                    title="Quote & ask Otis"
+                    onClick={() => onQuoteMessage(message.content_text)}
+                  >
+                    <ReplyIcon />
+                  </Button>
+                )}
                 {message.content_text && (
                   <Button variant="ghost" size="icon-xs" type="button" className="otis-msg-action text-muted-foreground hover:text-foreground" aria-label={isMember ? 'Copy message' : 'Copy response'} title="Copy" onClick={() => void handleCopy(message.id, message.content_text)}>
                     {copiedId === message.id ? <CheckIcon /> : <CopyIcon />}

@@ -4,7 +4,9 @@
 
 Work selected by the user proceeds within that scope. Do not require a new handoff/approval cycle for routine reversible engineering, and do not create one report per review round. Keep current specs/status/backlog updated; preserve unique detailed evidence separately.
 
-## Recommended next pass, 2026-10-10
+## Recommended next pass, 2026-10-10 (updated 2026-11-19)
+
+For the consolidated product/UX roadmap, see [Product Depth Vision](product-depth-vision.md) (Horizons 1–3 core features implemented locally on top of `e2c3ccb` — see [Implementation status](../docs/status.md#current-source-snapshot-2026-11-19); Horizon 4 remains separately authorized). Below is the original infrastructure & ledger backlog from `813bc27`:
 
 Source baseline: `813bc27` (latest committed application change `2bcae14`) plus the existing uncommitted working tree. This is advice from code review, not implementation or release acceptance. The core architecture is present: durable acceptance/ledger/replay, scoped identity, direct actor streaming, client files, search, media and explicit reminders. Remaining gaps concern whether those capabilities stay reliable and easy to use. Keep the existing backlog IDs; do not create another numbered plan series.
 

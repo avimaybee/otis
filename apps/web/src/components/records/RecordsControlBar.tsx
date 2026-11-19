@@ -6,7 +6,8 @@ import {
   SearchIcon, CloseIcon, PlusIcon, FilterIcon,
   TableIcon, LayoutListIcon, UndoIcon, RedoIcon,
   SaveIcon, HistoryIcon, AlertCircleIcon, RefreshIcon,
-  CopyIcon, TrashIcon, CheckIcon,
+  CopyIcon, TrashIcon, CheckIcon, SparklesIcon, UploadIcon,
+  ArrowDownIcon, BookmarkIcon,
 } from '../icons.js';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem,
@@ -58,10 +59,13 @@ export interface RecordsControlBarProps {
   onCopySelection: () => void;
   onRemoveSelection: () => void;
   onClearSelection: () => void;
+  onAskOtisSelection?: () => void;
   copying: boolean;
   copyFeedback: string | null;
   onOpenHistory: () => void;
   onOpenDuplicates?: () => void;
+  onOpenImport?: () => void;
+  onExportCsv?: () => void;
   onRefresh: () => void;
   isRefreshing: boolean;
   /** Optional Auto-save toggle (must default to false in parent). */
@@ -70,6 +74,15 @@ export interface RecordsControlBarProps {
   /** Optional live sync status indicator. */
   liveStatus?: 'connecting' | 'live' | 'resyncing' | 'closed';
   liveLabel?: string;
+  /** Optional ephemeral teammate presence count & names on this list. */
+  peerViewingCount?: number;
+  peerViewingNames?: string[];
+  /** Optional Saved Views strip (built-in quick slices + custom local views). */
+  views?: Array<{ id: string; name: string; custom?: boolean }>;
+  activeViewId?: string;
+  onSelectView?: (viewId: string) => void;
+  onSaveCurrentView?: () => void;
+  onDeleteCustomView?: (viewId: string) => void;
 }
 
 const STATUS_OPTIONS = ['all', 'new', 'warm', 'hot', 'won', 'cold', 'lost', 'deprioritized', 'open', 'done'];
@@ -123,6 +136,12 @@ export function RecordsControlBar(props: RecordsControlBarProps) {
           <span className="text-xs text-subtle hidden sm:inline">Loaded rows only</span>
         </div>
         <div className="flex items-center gap-2">
+          {props.onAskOtisSelection && (
+            <Button variant="outline" size="sm" onClick={props.onAskOtisSelection} className="h-8 gap-1 text-xs">
+              <SparklesIcon size={14} />
+              <span>Ask Otis</span>
+            </Button>
+          )}
           <Button variant="ghost" size="sm" onClick={props.onCopySelection} disabled={props.copying} className="h-8 gap-1 text-xs">
             {props.copyFeedback ? <CheckIcon /> : <CopyIcon />}
             <span>{props.copyFeedback ?? (props.copying ? 'Copying…' : 'Copy')}</span>
@@ -285,6 +304,19 @@ export function RecordsControlBar(props: RecordsControlBarProps) {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" side="bottom">
+            {props.onOpenImport && (
+              <DropdownMenuItem onSelect={props.onOpenImport} className="gap-2">
+                <UploadIcon size={14} />
+                <span>Import CSV</span>
+              </DropdownMenuItem>
+            )}
+            {props.onExportCsv && (
+              <DropdownMenuItem onSelect={props.onExportCsv} className="gap-2">
+                <ArrowDownIcon />
+                <span>Export CSV</span>
+              </DropdownMenuItem>
+            )}
+            {(props.onOpenImport || props.onExportCsv) && <DropdownMenuSeparator />}
             <DropdownMenuItem onSelect={props.onOpenHistory} className="gap-2">
               <HistoryIcon />
               <span>History</span>
@@ -342,6 +374,63 @@ export function RecordsControlBar(props: RecordsControlBarProps) {
               />
               <span>{props.liveLabel ?? liveStatusText(props.liveStatus)}</span>
             </span>
+          )}
+          {(props.peerViewingCount ?? 0) > 0 && (
+            <span
+              className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2 py-1 text-xs text-muted-foreground"
+              title={props.peerViewingNames?.length ? `Viewing: ${props.peerViewingNames.join(', ')}` : undefined}
+            >
+              <span className="size-1.5 rounded-full bg-highlight" aria-hidden="true" />
+              <span>{props.peerViewingCount} viewing</span>
+            </span>
+          )}
+        </div>
+      )}
+      {props.views && props.views.length > 0 && props.onSelectView && (
+        <div
+          className="flex w-full items-center gap-1 overflow-x-auto pt-1"
+          role="tablist"
+          aria-label="Saved views"
+        >
+          {props.views.map((view) => {
+            const active = (props.activeViewId ?? 'all') === view.id;
+            return (
+              <div key={view.id} className="inline-flex items-center shrink-0">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => props.onSelectView?.(view.id)}
+                  className={`inline-flex h-7 items-center gap-1 rounded-full border px-3 text-xs cursor-pointer transition-colors ${
+                    active
+                      ? 'border-border bg-accent text-foreground font-medium'
+                      : 'border-transparent bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground'
+                  }`}
+                >
+                  <span>{view.name}</span>
+                </button>
+                {view.custom && props.onDeleteCustomView && (
+                  <button
+                    type="button"
+                    aria-label={`Remove saved view ${view.name}`}
+                    onClick={() => props.onDeleteCustomView?.(view.id)}
+                    className="ml-1 inline-flex size-5 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+                  >
+                    <CloseIcon />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          {props.onSaveCurrentView && (
+            <button
+              type="button"
+              onClick={props.onSaveCurrentView}
+              className="ml-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-dashed border-border px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
+            >
+              <BookmarkIcon size={12} />
+              <span>Save view</span>
+            </button>
           )}
         </div>
       )}

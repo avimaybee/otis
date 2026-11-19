@@ -38,6 +38,15 @@ export interface TelegramVenueObject {
   google_place_type?: string;
 }
 
+export interface TelegramForwardOriginObject {
+  type?: 'user' | 'hidden_user' | 'chat' | 'channel';
+  date?: number;
+  sender_user?: TelegramUserObject;
+  sender_user_name?: string;
+  sender_chat?: TelegramChatObject;
+  chat?: TelegramChatObject;
+}
+
 export interface TelegramMessageObject {
   message_id: number;
   from?: TelegramUserObject;
@@ -54,6 +63,11 @@ export interface TelegramMessageObject {
   audio?: unknown;
   contact?: unknown;
   sticker?: unknown;
+  forward_origin?: TelegramForwardOriginObject;
+  forward_from?: TelegramUserObject;
+  forward_sender_name?: string;
+  forward_from_chat?: TelegramChatObject;
+  forward_date?: number;
 }
 
 export interface TelegramCallbackQueryObject {
@@ -92,6 +106,12 @@ export interface NormalizedTelegramUpdate {
   senderIsBot: boolean;
   /** Canonical numeric ID of the replied-to message, when this is a native reply. */
   replyToMessageId: string | null;
+  /** Present when the member forwarded an external message into Otis on Telegram. */
+  forwardOrigin?: {
+    kind: 'user' | 'hidden_user' | 'chat' | 'channel';
+    senderName: string;
+    date?: number;
+  };
   isPrivateChat: boolean;
   kind: TelegramMessageKind;
   text?: string;
@@ -191,12 +211,45 @@ export function normalizeTelegramUpdate(
   }
 
   const externalId = `${botInstallationId}:${u.update_id}`;
+
+  const extractForwardOrigin = (): NormalizedTelegramUpdate['forwardOrigin'] => {
+    const fo = msg.forward_origin;
+    if (fo && typeof fo === 'object') {
+      if (fo.type === 'user' && fo.sender_user) {
+        const name = [fo.sender_user.first_name, fo.sender_user.last_name].filter(Boolean).join(' ').trim() || fo.sender_user.username || 'Unknown sender';
+        return { kind: 'user', senderName: name, ...(typeof fo.date === 'number' ? { date: fo.date } : {}) };
+      }
+      if (fo.type === 'hidden_user' && fo.sender_user_name) {
+        return { kind: 'hidden_user', senderName: fo.sender_user_name.trim() || 'Hidden sender', ...(typeof fo.date === 'number' ? { date: fo.date } : {}) };
+      }
+      if (fo.type === 'chat' && fo.sender_chat) {
+        return { kind: 'chat', senderName: fo.sender_chat.title || fo.sender_chat.username || 'Chat', ...(typeof fo.date === 'number' ? { date: fo.date } : {}) };
+      }
+      if (fo.type === 'channel' && fo.chat) {
+        return { kind: 'channel', senderName: fo.chat.title || fo.chat.username || 'Channel', ...(typeof fo.date === 'number' ? { date: fo.date } : {}) };
+      }
+    }
+    if (msg.forward_from) {
+      const name = [msg.forward_from.first_name, msg.forward_from.last_name].filter(Boolean).join(' ').trim() || msg.forward_from.username || 'Unknown sender';
+      return { kind: 'user', senderName: name, ...(typeof msg.forward_date === 'number' ? { date: msg.forward_date } : {}) };
+    }
+    if (msg.forward_sender_name) {
+      return { kind: 'hidden_user', senderName: msg.forward_sender_name.trim() || 'Hidden sender', ...(typeof msg.forward_date === 'number' ? { date: msg.forward_date } : {}) };
+    }
+    if (msg.forward_from_chat) {
+      return { kind: 'chat', senderName: msg.forward_from_chat.title || msg.forward_from_chat.username || 'Chat', ...(typeof msg.forward_date === 'number' ? { date: msg.forward_date } : {}) };
+    }
+    return undefined;
+  };
+  const forwardOrigin = extractForwardOrigin();
+
   const baseIds = {
     telegramUserId,
     telegramChatId,
     telegramMessageId,
     senderIsBot,
     replyToMessageId,
+    ...(forwardOrigin ? { forwardOrigin } : {}),
   };
 
   const venue = msg.venue;

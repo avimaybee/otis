@@ -9,7 +9,8 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from 'react';
-import { currencyFractionDigits, quoteMajorUnits } from '@otis/contracts';
+import { currencyFractionDigits, quoteMajorUnits, type RecordsPresenceEntry } from '@otis/contracts';
+import { isLocalDateOverdue } from '../../i18n/format.js';
 import type { DirtyCellState, RecordColumn, RecordValue } from './types.js';
 import type { OverlayRow } from './useRecordsDraft.js';
 import {
@@ -95,6 +96,14 @@ export interface RecordsGridProps {
   hasMore?: boolean;
   onLoadMore?: () => void;
   loadingMore?: boolean;
+  /** Optional ephemeral teammate presence markers on cells. */
+  peerPresence?: RecordsPresenceEntry[];
+  /** Emits focus/edit cell changes for soft presence broadcast. */
+  onFocusCellChange?: (cell: { rowId: string; columnId: string; editing: boolean } | null) => void;
+  /** Row context menu actions. */
+  onAskOtisRow?: (rowId: string, prompt?: string) => void;
+  onDuplicateRow?: (rowId: string) => void;
+  onDeleteRow?: (rowId: string) => void;
 }
 
 const ROW_HEIGHT_PX = 32;
@@ -151,10 +160,9 @@ function isQuoteColumn(col: Pick<RecordColumn, 'id'>): boolean {
 
 function isDateOverdue(col: RecordColumn, val: string, row: OverlayRow): boolean {
   if (col.id !== 'due' && col.type !== 'date') return false;
-  if (!/^\d{4}-\d{2}-\d{2}/.test(val)) return false;
-  const today = new Date().toISOString().slice(0, 10);
   const rowStatus = String(row.cells['status'] ?? '').toLowerCase();
-  return val.slice(0, 10) < today && !['done', 'completed', 'cancelled', 'won'].includes(rowStatus);
+  if (['done', 'completed', 'cancelled', 'won'].includes(rowStatus)) return false;
+  return isLocalDateOverdue(val);
 }
 
 function parseBooleanDisplay(display: string, semantic?: RecordValue): boolean | null {
@@ -248,6 +256,41 @@ export function RecordsGrid(props: RecordsGridProps) {
 
   const [fillTarget, setFillTarget] = useState<CellCoord | null>(null);
   const [isDraggingFill, setIsDraggingFill] = useState(false);
+  const [rowMenuId, setRowMenuId] = useState<string | null>(null);
+
+  const presenceByCell = useMemo(() => {
+    const map = new Map<string, RecordsPresenceEntry[]>();
+    for (const p of props.peerPresence ?? []) {
+      if (!p.row_id || !p.column_id) continue;
+      const key = `${p.row_id}:${p.column_id}`;
+      const list = map.get(key);
+      if (list) list.push(p);
+      else map.set(key, [p]);
+    }
+    return map;
+  }, [props.peerPresence]);
+
+  const onFocusCellChangeRef = useRef(props.onFocusCellChange);
+  onFocusCellChangeRef.current = props.onFocusCellChange;
+  useEffect(() => {
+    const cb = onFocusCellChangeRef.current;
+    if (!cb) return;
+    if (!focusCell) {
+      cb(null);
+      return;
+    }
+    const row = rows[focusCell.row];
+    const col = columns[focusCell.col];
+    if (!row || !col) {
+      cb(null);
+      return;
+    }
+    const isEditingNow = Boolean(
+      (editingCell && editingCell.row === focusCell.row && editingCell.col === focusCell.col) ||
+      (popoverCell && popoverCell.row === focusCell.row && popoverCell.col === focusCell.col),
+    );
+    cb({ rowId: row.id, columnId: col.id, editing: isEditingNow });
+  }, [focusCell, editingCell, popoverCell, rows, columns]);
 
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
   const [renamingColId, setRenamingColId] = useState<string | null>(null);
@@ -1028,7 +1071,13 @@ export function RecordsGrid(props: RecordsGridProps) {
               ? `Formula bar for ${activeColumn.name} row ${focusCell!.row + 1}`
               : 'Formula bar'
           }
-          value={fxEditing ? fxDraft : activeEditableText}
+          value={
+            fxEditing
+              ? fxDraft
+              : activeColumn?.type === 'calculation' && activeColumn.calculation?.expression
+                ? `= ${activeColumn.calculation.expression}${activeEditableText ? `  (${activeEditableText})` : ''}`
+                : activeEditableText
+          }
           readOnly={!activeColumn || !activeRow || !hasInlineEditor(activeColumn)}
           placeholder={
             activeColumn && activeRow
@@ -1298,8 +1347,12 @@ export function RecordsGrid(props: RecordsGridProps) {
                     className="otis-records__sheet-tr group"
                     data-selected={isRowSelected}
                     aria-rowindex={rowIdx + 1}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setRowMenuId(entry.id);
+                    }}
                   >
-                    {/* Sticky Row Gutter: index, selection checkbox, and hover Open detail button */}
+                    {/* Sticky Row Gutter: index, selection checkbox, row context menu, and hover Open detail button */}
                     <td className="otis-records__sheet-gutter">
                       <div className="relative flex items-center justify-between gap-1 px-1 h-full">
                         <input
@@ -1309,9 +1362,69 @@ export function RecordsGrid(props: RecordsGridProps) {
                           onChange={() => toggleSelectRow(entry.id)}
                           className="rounded-sm border-border shrink-0"
                         />
-                        <span className="otis-records__row-num text-xs text-subtle tabular-nums group-hover:opacity-0 group-focus-within:opacity-0">
-                          {rowIdx + 1}
-                        </span>
+                        <DropdownMenu
+                          open={rowMenuId === entry.id}
+                          onOpenChange={(open) => setRowMenuId(open ? entry.id : null)}
+                        >
+                          <DropdownMenuTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label={`Row actions for ${primaryName || `row ${rowIdx + 1}`}`}
+                              className="otis-records__row-num text-xs text-subtle tabular-nums group-hover:opacity-0 group-focus-within:opacity-0 cursor-pointer"
+                            >
+                              {rowIdx + 1}
+                            </button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="start" side="right" className="w-48">
+                            <DropdownMenuItem onSelect={() => props.onOpenRow(entry.id)}>
+                              {entry.source === 'entity' ? 'Open client file' : 'Open row details'}
+                            </DropdownMenuItem>
+                            {entry.source === 'entity' && props.onAskOtisRow && (
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  props.onAskOtisRow?.(
+                                    entry.id,
+                                    `Prepare me for a call with ${primaryName || entry.id}: last contact, quotes, open promises, waiting on, preferences, and disputes. Client reference: ${entry.id}`,
+                                  )
+                                }
+                              >
+                                Prep call brief
+                              </DropdownMenuItem>
+                            )}
+                            {props.onAskOtisRow && (
+                              <DropdownMenuItem onSelect={() => props.onAskOtisRow?.(entry.id)}>
+                                Ask Otis about this row
+                              </DropdownMenuItem>
+                            )}
+                            <DropdownMenuItem
+                              onSelect={() => {
+                                const tsv = columns.map((c) => getDisplayText(entry, c)).join('\t');
+                                void navigator.clipboard?.writeText(tsv).then(() => {
+                                  setCopyToast('Row copied');
+                                  window.setTimeout(() => setCopyToast(null), 1800);
+                                });
+                              }}
+                            >
+                              Copy row
+                            </DropdownMenuItem>
+                            {props.onDuplicateRow && (
+                              <DropdownMenuItem onSelect={() => props.onDuplicateRow?.(entry.id)}>
+                                Duplicate row
+                              </DropdownMenuItem>
+                            )}
+                            {props.onDeleteRow && (
+                              <>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  onSelect={() => props.onDeleteRow?.(entry.id)}
+                                  className="text-destructive focus:text-destructive"
+                                >
+                                  Delete row
+                                </DropdownMenuItem>
+                              </>
+                            )}
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                         <button
                           type="button"
                           onClick={(e) => {
@@ -1347,6 +1460,8 @@ export function RecordsGrid(props: RecordsGridProps) {
                       const dirty = Boolean(dirtyCells[cellKey]);
                       const peerMarker = recentPeerCells[cellKey];
                       const hasPeerUpdate = Boolean(peerMarker);
+                      const cellPeers = presenceByCell.get(cellKey);
+                      const activePeer = cellPeers?.[0];
                       const readonly = isReadOnlyColumn(col);
                       const editorKind = getInlineEditorKind(col);
                       const display = getDisplayText(entry, col);
@@ -1450,6 +1565,15 @@ export function RecordsGrid(props: RecordsGridProps) {
                                   }
                                   aria-label="Updated by teammate"
                                 />
+                              )}
+                              {activePeer && (
+                                <span
+                                  className="ml-auto inline-flex h-5 shrink-0 items-center rounded-full border border-highlight bg-muted px-1 text-xs text-foreground"
+                                  title={`${activePeer.display_name} is ${activePeer.editing ? 'editing' : 'viewing'} this cell`}
+                                  aria-label={`${activePeer.display_name} is ${activePeer.editing ? 'editing' : 'viewing'}`}
+                                >
+                                  {activePeer.display_name.slice(0, 2)}
+                                </span>
                               )}
                             </div>
                           )}

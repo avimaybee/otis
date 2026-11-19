@@ -14,6 +14,7 @@ import type {
   ModelOption,
   ThinkingChoiceDTO,
   ThinkingOptionDTO,
+  TodayBriefItemDTO,
 } from '@otis/contracts';
 import { validateChatMessageRequest, VOICE_FORMATS } from '@otis/contracts';
 import {
@@ -189,7 +190,7 @@ export interface CommandExecutionContext {
 }
 
 export type CommandExecution =
-  | { kind: 'reply'; text: string; effects: CommandEffect[] }
+  | { kind: 'reply'; text: string; effects: CommandEffect[]; briefItems?: TodayBriefItemDTO[] }
   | { kind: 'not_a_command' };
 
 export type CommandEffect =
@@ -537,7 +538,33 @@ export async function executeCommand(
       if (briefResult.status === 'skipped') {
         return { kind: 'reply', text: 'You are not a member of this workspace.', effects: [] };
       }
-      return { kind: 'reply', text: briefResult.text || 'You have no due work right now.', effects: [] };
+      const entityIds = [...new Set(briefResult.items.map((item) => item.entityId).filter((id): id is string => Boolean(id)))];
+      const entityNameById = new Map<string, string>();
+      if (entityIds.length > 0) {
+        const rows = (
+          await context.db
+            .prepare(`SELECT id, name FROM entities WHERE workspace_id = ? AND id IN (${entityIds.map(() => '?').join(',')})`)
+            .bind(context.workspaceId, ...entityIds)
+            .all<{ id: string; name: string }>()
+        ).results || [];
+        for (const r of rows) entityNameById.set(r.id, r.name);
+      }
+      const briefItems: TodayBriefItemDTO[] = briefResult.items.map((item) => ({
+        position: item.position,
+        title: item.title,
+        reason: item.reason,
+        category: item.kind,
+        due_date: item.dueLabel,
+        task_id: item.taskId,
+        entity_id: item.entityId,
+        entity_name: item.entityId ? (entityNameById.get(item.entityId) ?? null) : null,
+      }));
+      return {
+        kind: 'reply',
+        text: briefResult.text || 'You have no due work right now.',
+        effects: [],
+        briefItems,
+      };
     }
 
     case 'sheet':
@@ -726,7 +753,15 @@ export async function handleExecuteCommand(request: Request, env: Env, workspace
     await notifyActorChatActivity(env, workspaceId, chatId);
     const saved = await env.DB.prepare(`SELECT payload_json FROM run_activity WHERE workspace_id = ? AND chat_id = ? AND run_id = ? AND type = 'answer_saved' ORDER BY cursor DESC LIMIT 1`).bind(workspaceId, chatId, accepted.run_id).first<{ payload_json: string }>();
     const completion = saved ? JSON.parse(saved.payload_json) as { reply: string; selected_workspace_id: string | null } : { reply: command.reply, selected_workspace_id: null };
-    return jsonSuccess({ ...accepted, ...completion }, request.url.includes('/commands') ? 200 : 202, { 'x-request-id': requestId });
+    return jsonSuccess(
+      {
+        ...accepted,
+        ...completion,
+        ...(outcome.briefItems !== undefined ? { brief_items: outcome.briefItems } : {}),
+      },
+      request.url.includes('/commands') ? 200 : 202,
+      { 'x-request-id': requestId },
+    );
   } catch (err) {
     const name = err instanceof Error ? err.name : '';
     return jsonError(name === 'ConflictError' ? 409 : name === 'ForbiddenError' ? 403 : name === 'NotFoundError' ? 404 : name === 'ValidationError' ? 422 : 500, name === 'ConflictError' ? 'conflict' : 'command_failed', 'The command could not be accepted. Retry with the same message ID.', requestId);

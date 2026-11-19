@@ -1677,6 +1677,9 @@ export async function acceptTelegramInbound(
   // Concurrent duplicate delivery of the same update races here: a UNIQUE
   // violation rereads and verifies the persisted record instead of failing.
   try {
+    const acceptedText = normalized.forwardOrigin
+      ? `[Forwarded from ${normalized.forwardOrigin.senderName} — external context]\n${normalized.text!}`
+      : normalized.text!;
     const accepted = await acceptTelegramTextMessage(db, {
       workspaceId,
       userId,
@@ -1684,7 +1687,7 @@ export async function acceptTelegramInbound(
       externalId: normalized.externalId,
       fingerprint,
       persistedPayload,
-      text: normalized.text!,
+      text: acceptedText,
       now,
     });
     if (options?.botToken && normalized.telegramMessageId) {

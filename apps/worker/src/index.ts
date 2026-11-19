@@ -3,7 +3,7 @@
  * Cloudflare Worker API & Durable Object router for Otis.
  */
 
-import type { HealthResponse, RecordsStreamChangeEvent } from '@otis/contracts';
+import type { HealthResponse, RecordsPresenceEntry, RecordsStreamChangeEvent } from '@otis/contracts';
 import { handleAuthSession, handleLogout } from './routes/auth.js';
 import { handleGetMe } from './routes/me.js';
 import {
@@ -21,7 +21,13 @@ import {
 } from './routes/chats.js';
 import { handleGetChatDetail, handleGetMessages } from './routes/chat.js';
 import { handleExportWorkspace } from './routes/exports.js';
-import { createRecordsStream, handleGetRecords, handleSaveRecords } from './routes/records.js';
+import { createRecordsStream, handleGetRecords, handleSaveRecords, handleUpdateRecordsPresence } from './routes/records.js';
+import {
+  handleMarkDraftSent,
+  handleTaskQuickAction,
+  handleListWorkspaceMemory,
+  handleWorkspaceMemoryAction,
+} from './routes/workspaceActions.js';
 import { handleEntityFileAction, handleGetEntityFile } from './routes/entities.js';
 import { handleFollowUps } from './routes/followups.js';
 import { handleGetActivity } from './routes/activity.js';
@@ -570,6 +576,17 @@ export class WorkspaceActor {
         }
         return jsonSuccess({ status: 'ok' }, 200);
       }
+      if (body.action === 'records_presence') {
+        const { liveChatBus } = await import('./chat/liveBus.js');
+        const removeUserId = (body as { remove_user_id?: unknown }).remove_user_id;
+        const entry = (body as { entry?: RecordsPresenceEntry }).entry;
+        if (typeof removeUserId === 'string' && removeUserId) {
+          liveChatBus.removeRecordsPresence(workspaceId, removeUserId);
+        } else if (entry && typeof entry === 'object' && entry.user_id) {
+          liveChatBus.updateRecordsPresence(workspaceId, entry);
+        }
+        return jsonSuccess({ status: 'ok' }, 200);
+      }
     } catch (err) {
       return jsonError(500, 'actor_error', err instanceof Error ? err.message : String(err), 'actor');
     }
@@ -664,6 +681,14 @@ export default {
       if (workspaceSourceMatch && request.method === 'GET') return await handleGetWorkspaceSource(request, env, decodeURIComponent(workspaceSourceMatch[1]!), decodeURIComponent(workspaceSourceMatch[2]!), requestId);
       const entityFileMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/entities\/([^/]+)\/file$/);
       if (entityFileMatch && request.method === 'GET') return await handleGetEntityFile(request, env, decodeURIComponent(entityFileMatch[1]!), decodeURIComponent(entityFileMatch[2]!), requestId);
+      const recordsPresenceMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/records\/presence$/);
+      if (recordsPresenceMatch) {
+        const workspaceId = recordsPresenceMatch[1];
+        if (request.method === 'POST' && workspaceId) {
+          return await handleUpdateRecordsPresence(request, env, workspaceId, requestId, ctx);
+        }
+        return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
+      }
       const recordsMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/records$/);
       if (recordsMatch) {
         const workspaceId = recordsMatch[1];
@@ -672,6 +697,56 @@ export default {
         }
         if (request.method === 'POST' && workspaceId) {
           return await handleSaveRecords(request, env, workspaceId, requestId, ctx);
+        }
+        return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
+      }
+      const draftMarkSentMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/drafts\/([^/]+)\/mark-sent$/);
+      if (draftMarkSentMatch) {
+        if (request.method === 'POST') {
+          return await handleMarkDraftSent(
+            request,
+            env,
+            decodeURIComponent(draftMarkSentMatch[1]!),
+            decodeURIComponent(draftMarkSentMatch[2]!),
+            requestId,
+          );
+        }
+        return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
+      }
+      const taskQuickActionMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/tasks\/([^/]+)\/quick-action$/);
+      if (taskQuickActionMatch) {
+        if (request.method === 'POST') {
+          return await handleTaskQuickAction(
+            request,
+            env,
+            decodeURIComponent(taskQuickActionMatch[1]!),
+            decodeURIComponent(taskQuickActionMatch[2]!),
+            requestId,
+          );
+        }
+        return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
+      }
+      const memoryActionsMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/memory\/actions$/);
+      if (memoryActionsMatch) {
+        if (request.method === 'POST') {
+          return await handleWorkspaceMemoryAction(
+            request,
+            env,
+            decodeURIComponent(memoryActionsMatch[1]!),
+            requestId,
+          );
+        }
+        return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
+      }
+      const workspaceMemoryMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/memory$/);
+      if (workspaceMemoryMatch) {
+        if (request.method === 'GET') {
+          return await handleListWorkspaceMemory(
+            request,
+            env,
+            decodeURIComponent(workspaceMemoryMatch[1]!),
+            requestId,
+          );
         }
         return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
       }

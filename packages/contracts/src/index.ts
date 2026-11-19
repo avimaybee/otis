@@ -438,6 +438,10 @@ export interface Chat {
   created_at: string;
   updated_at: string;
   last_activity_at: string;
+  /** Quiet sidebar hints derived from live durable state; never authoritative for mutations. */
+  has_pending_question?: boolean;
+  has_active_run?: boolean;
+  channel?: ChannelType;
 }
 
 export interface CreateChatRequest {

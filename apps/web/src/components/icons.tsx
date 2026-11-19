@@ -4,7 +4,8 @@ import {
   SlidersHorizontal, Mic, Play, Pause, MoreVertical, Trash2, Plus,
   Table, Filter, Sparkles, History, Save, Redo2, LayoutList,
   Calculator, Calendar, DollarSign, Phone, Hash, Type, Download,
-  User, Users, Briefcase, RefreshCw, PanelLeft, ArrowLeft, LogOut, Image
+  User, Users, Briefcase, RefreshCw, PanelLeft, ArrowLeft, LogOut, Image,
+  Mail, MessageSquare, Send, Pin, Upload, Clock, ExternalLink, Bookmark, Reply, Keyboard
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 function icon(Component: LucideIcon, defaultSize = 18) {
@@ -57,5 +58,15 @@ export const RefreshIcon = icon(RefreshCw, 14);
 export const PanelLeftIcon = icon(PanelLeft, 18);
 export const ArrowLeftIcon = icon(ArrowLeft, 16);
 export const LogOutIcon = icon(LogOut, 16);
+export const MailIcon = icon(Mail, 14);
+export const MessageIcon = icon(MessageSquare, 14);
+export const TelegramIcon = icon(Send, 13);
+export const PinIcon = icon(Pin, 13);
+export const UploadIcon = icon(Upload, 16);
+export const ClockIcon = icon(Clock, 14);
+export const ExternalLinkIcon = icon(ExternalLink, 14);
+export const BookmarkIcon = icon(Bookmark, 14);
+export const ReplyIcon = icon(Reply, 14);
+export const KeyboardIcon = icon(Keyboard, 14);
 
 

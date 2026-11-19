@@ -8,6 +8,8 @@ export interface VoiceMessagePlayerProps {
   text?: string | null;
 }
 
+const SPEED_STEPS = [1, 1.5, 2] as const;
+
 function formatDuration(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '0:00';
   const m = Math.floor(sec / 60);
@@ -20,7 +22,10 @@ export function VoiceMessagePlayer({ workspaceId, mediaId, text }: VoiceMessageP
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [speedIndex, setSpeedIndex] = useState(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  const playbackRate = SPEED_STEPS[speedIndex]!;
 
   const cleanupAudio = useCallback(() => {
     if (audioRef.current) {
@@ -42,7 +47,7 @@ export function VoiceMessagePlayer({ workspaceId, mediaId, text }: VoiceMessageP
       const url = `/api/workspaces/${encodeURIComponent(workspaceId)}/media/${encodeURIComponent(mediaId)}`;
       const res = await fetch(url, { credentials: 'include' });
       if (res.status === 410) {
-        const body = await res.json().catch(() => null) as { error?: string } | null;
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
         if (body?.error === 'audio_expired') {
           setErrorMessage('Recording expired. Transcript retained.');
         } else {
@@ -71,6 +76,7 @@ export function VoiceMessagePlayer({ workspaceId, mediaId, text }: VoiceMessageP
     }
 
     if (status === 'paused' && audioRef.current) {
+      audioRef.current.playbackRate = playbackRate;
       void audioRef.current.play().then(
         () => setStatus('playing'),
         () => void inspectError(),
@@ -78,11 +84,11 @@ export function VoiceMessagePlayer({ workspaceId, mediaId, text }: VoiceMessageP
       return;
     }
 
-    // Idle or starting fresh
     cleanupAudio();
     setStatus('loading');
     const url = `/api/workspaces/${encodeURIComponent(workspaceId)}/media/${encodeURIComponent(mediaId)}`;
     const audio = new Audio(url);
+    audio.playbackRate = playbackRate;
     audioRef.current = audio;
 
     audio.onloadedmetadata = () => {
@@ -107,11 +113,26 @@ export function VoiceMessagePlayer({ workspaceId, mediaId, text }: VoiceMessageP
     void audio.play().then(
       () => setStatus('playing'),
       () => {
-        // Play failed (e.g. 404/410 HTTP error)
         void inspectError();
       },
     );
-  }, [status, workspaceId, mediaId, cleanupAudio, inspectError]);
+  }, [status, workspaceId, mediaId, playbackRate, cleanupAudio, inspectError]);
+
+  const cycleSpeed = () => {
+    const nextIdx = (speedIndex + 1) % SPEED_STEPS.length;
+    setSpeedIndex(nextIdx);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = SPEED_STEPS[nextIdx]!;
+    }
+  };
+
+  const handleSeek = (nextSec: number) => {
+    if (!Number.isFinite(nextSec) || nextSec < 0) return;
+    setCurrentTime(nextSec);
+    if (audioRef.current) {
+      audioRef.current.currentTime = nextSec;
+    }
+  };
 
   return (
     <div className="space-y-2" data-testid="voice-message-player">
@@ -140,7 +161,19 @@ export function VoiceMessagePlayer({ workspaceId, mediaId, text }: VoiceMessageP
             >
               {status === 'playing' ? <PauseIcon /> : <PlayIcon />}
             </Button>
-            <span className="tabular-nums">
+            {duration > 0 && (
+              <input
+                type="range"
+                min={0}
+                max={duration}
+                step={0.1}
+                value={Math.min(currentTime, duration)}
+                onChange={(e) => handleSeek(Number(e.target.value))}
+                aria-label="Seek voice recording"
+                className="flex-1 min-w-16 h-1 accent-foreground cursor-pointer"
+              />
+            )}
+            <span className="tabular-nums shrink-0">
               {status === 'loading'
                 ? 'Loading…'
                 : status === 'playing' || status === 'paused'
@@ -149,6 +182,18 @@ export function VoiceMessagePlayer({ workspaceId, mediaId, text }: VoiceMessageP
                 ? formatDuration(duration)
                 : 'Play recording'}
             </span>
+            {(status === 'playing' || status === 'paused' || duration > 0) && (
+              <Button
+                variant="ghost"
+                size="xs"
+                type="button"
+                className="h-6 px-1 text-xs tabular-nums text-muted-foreground hover:text-foreground shrink-0"
+                aria-label={`Playback speed ${playbackRate}x`}
+                onClick={cycleSpeed}
+              >
+                {playbackRate}x
+              </Button>
+            )}
           </>
         )}
       </div>

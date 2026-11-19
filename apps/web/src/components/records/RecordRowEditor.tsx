@@ -75,19 +75,58 @@ export function RecordRowEditor({
 
   return (
     <Sheet open={open} onOpenChange={(isOpen) => { if (!isOpen) onClose(); }}>
-      <SheetContent side="right" className="flex flex-col sm:max-w-md w-full bg-sidebar border-border p-0">
-        <SheetHeader className="p-4 border-b border-border flex flex-col gap-1">
+      <SheetContent side="right" className={`flex flex-col w-full bg-sidebar border-border p-0 ${showFile ? 'sm:max-w-2xl' : 'sm:max-w-md'}`}>
+        <SheetHeader className="p-4 border-b border-border flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
             <SheetTitle className="text-base font-medium truncate">{title}</SheetTitle>
           </div>
-          <span className="text-xs text-subtle">
-            {row.source === 'entity' ? 'Lead entity' : row.source === 'task' ? 'Task record' : 'Custom list row'}
-          </span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-subtle">
+              {row.source === 'entity' ? 'Lead entity' : row.source === 'task' ? 'Task record' : 'Custom list row'}
+            </span>
+            {row.source === 'entity' && workspaceId && userId && (
+              <div className="flex items-center gap-1" role="tablist" aria-label="Row inspector view">
+                <Button
+                  variant={!showFile ? 'default' : 'ghost'}
+                  size="xs"
+                  type="button"
+                  role="tab"
+                  aria-selected={!showFile}
+                  onClick={() => setShowFile(false)}
+                >
+                  Fields
+                </Button>
+                <Button
+                  variant={showFile ? 'default' : 'ghost'}
+                  size="xs"
+                  type="button"
+                  role="tab"
+                  aria-selected={showFile}
+                  aria-expanded={showFile}
+                  onClick={() => setShowFile(true)}
+                >
+                  View complete client file
+                </Button>
+              </div>
+            )}
+          </div>
         </SheetHeader>
 
-        {/* Scrollable form fields */}
+        {/* Scrollable form fields or full dossier */}
         <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
-          {row.source === 'entity' && workspaceId && userId && <section className="space-y-4"><Button variant="outline" onClick={() => setShowFile(v => !v)} aria-expanded={showFile}>{showFile ? 'Close client file' : 'View complete client file'}</Button>{showFile && <Suspense fallback={<p role="status">Opening client file…</p>}><EntityFilePane key={`${workspaceId}:${userId}:${row.id}`} workspaceId={workspaceId} userId={userId} entityId={row.id} onAsk={question => onAskOtisAboutRow?.(row, question)} onOpenChat={onOpenChat}/></Suspense>}</section>}
+          {showFile && row.source === 'entity' && workspaceId && userId ? (
+            <Suspense fallback={<p role="status">Opening client file…</p>}>
+              <EntityFilePane
+                key={`${workspaceId}:${userId}:${row.id}`}
+                workspaceId={workspaceId}
+                userId={userId}
+                entityId={row.id}
+                onAsk={(question) => onAskOtisAboutRow?.(row, question)}
+                onOpenChat={onOpenChat}
+              />
+            </Suspense>
+          ) : (
+            <>
           {columns.map(col => {
             const val = getEffectiveValue(col);
             const dirty = isDirty(col.id);
@@ -212,6 +251,8 @@ export function RecordRowEditor({
               <span>Ask Otis</span>
             </Button>
           </div>
+            </>
+          )}
         </div>
 
         {/* Footer actions */}

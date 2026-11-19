@@ -108,7 +108,7 @@ export async function handleUploadDocument(
     return jsonError(400, 'invalid_upload_id', 'Use the same upload ID when retrying.', requestId);
 
   const isPdfExt = /\.pdf$/i.test(filename);
-  const isTxtExt = /\.(txt|text)$/i.test(filename);
+  const isTxtExt = /\.(txt|text|csv|tsv|vcf)$/i.test(filename);
   const isMdExt = /\.(md|markdown)$/i.test(filename);
   const contentTypeHdr = (request.headers.get('content-type') ?? '').toLowerCase();
 
@@ -119,7 +119,7 @@ export async function handleUploadDocument(
     return jsonError(
       400,
       'invalid_document_type',
-      'Supported formats are PDF (.pdf), plain text (.txt), and Markdown (.md).',
+      'Supported formats are PDF (.pdf), plain text (.txt), Markdown (.md), CSV/TSV, and vCard (.vcf).',
       requestId,
     );
   }

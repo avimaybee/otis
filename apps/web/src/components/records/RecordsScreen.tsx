@@ -2,16 +2,19 @@ import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense, Comp
 import { Toaster, toast } from 'sonner';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Button } from '../ui/button.js';
-import { Input } from '../ui/input.js';
 import { HistoryNav } from '../HistoryNav.js';
 import { SettingsPane } from '../SettingsPane.js';
-import { Overlay } from '../Overlay.js';
-import { SparklesIcon, MenuIcon, CloseIcon } from '../icons.js';
+import { WorkspaceShellDialogs } from '../WorkspaceShellDialogs.js';
+import { FollowUps } from '../FollowUps.js';
+import { SavedMemorySheet } from '../SavedMemorySheet.js';
+import { WorkspaceHistorySearch } from '../WorkspaceHistorySearch.js';
+import { SparklesIcon, MenuIcon } from '../icons.js';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '../ui/dropdown-menu.js';
 import { api, ApiError } from '../../api/client.js';
 import { useNavChats, fetchMoreChats, qk } from '../../api/queries.js';
+import { isLocalDateOverdue } from '../../i18n/format.js';
 import type {
   RecordColumn,
   RecordList,
@@ -19,10 +22,10 @@ import type {
   RecordRow,
   RecordValue,
 } from './types.js';
-import { quoteMajorUnits, type RecordsResponse, type RecordsStreamChangeEvent } from '@otis/contracts';
+import { quoteMajorUnits, type RecordsPresenceEntry, type RecordsResponse, type RecordsStreamChangeEvent, type RecordsStreamPresenceEvent } from '@otis/contracts';
 import { RecordsControlBar, RecordsEditBar, type RecordConflictComparison, type SortSpec } from './RecordsControlBar.js';
-import { RecordsTable } from './RecordsTable.js';
 import { buildSaveChunks, remapPendingChunks, planPaste, parseMoneyInput, type GridCellEdit } from './gridCore.js';
+import { RecordsImportDialog, buildSafeCsv } from './RecordsImportDialog.js';
 import { RecordRowList } from './RecordRowList.js';
 import { RecordRowEditor } from './RecordRowEditor.js';
 import { AddColumnDialog } from './AddColumnDialog.js';
@@ -37,26 +40,54 @@ import type { RecordEdit, RecordFieldType } from './types.js';
 
 const RecordsGridLazy = lazy(() => import('./RecordsGrid.js').then((m) => ({ default: m.RecordsGrid })));
 
-/** A grid crash never takes the page down: the DOM table stays available. */
-class GridErrorBoundary extends Component<{ children: ReactNode; fallback: ReactNode }, { failed: boolean }> {
+/** A grid crash never takes the page down: reload or switch to Card view. */
+class GridErrorBoundary extends Component<
+  { children: ReactNode; onSwitchCards: () => void },
+  { failed: boolean }
+> {
   state = { failed: false };
   static getDerivedStateFromError() {
     return { failed: true };
   }
   render() {
-    return this.state.failed ? this.props.fallback : this.props.children;
+    if (this.state.failed) {
+      return (
+        <div role="alert" className="flex flex-col items-start gap-3 p-6 text-sm text-foreground">
+          <p className="font-medium">The spreadsheet grid hit a display error. Your saved data and draft are safe.</p>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" type="button" onClick={() => this.setState({ failed: false })}>
+              Reload spreadsheet
+            </Button>
+            <Button variant="ghost" size="sm" type="button" onClick={this.props.onSwitchCards}>
+              Switch to Card view
+            </Button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
   }
+}
+
+interface CustomSavedView {
+  id: string;
+  name: string;
+  search: string;
+  statusFilter: string | null;
+  sort: SortSpec;
+  hiddenColumns: string[];
 }
 
 export interface RecordsScreenProps {
   workspaceId: string;
   listId?: string | null;
+  viewId?: string | null;
   workspaces: { id: string; name: string; role?: string }[];
   userId: string;
   members: Record<string, string>;
   onSignOut: () => void;
   onNavigate: (workspace: string, chat: string | null, replace?: boolean) => void;
-  onNavigateToList?: (workspace: string, listId: string, replace?: boolean) => void;
+  onNavigateToList?: (workspace: string, listId: string, replace?: boolean, viewId?: string | null) => void;
   onRefreshSession?: () => Promise<void>;
 }
 
@@ -520,6 +551,15 @@ export function RecordsScreen(props: RecordsScreenProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isUnifiedSearchOpen, setIsUnifiedSearchOpen] = useState(false);
   const [isDuplicatesOpen, setIsDuplicatesOpen] = useState(false);
+  const [isImportOpen, setIsImportOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [followUpsOpen, setFollowUpsOpen] = useState(false);
+  const [savedMemoryOpen, setSavedMemoryOpen] = useState(false);
+  const [historySearchOpen, setHistorySearchOpen] = useState(false);
+  const [activeViewId, setActiveViewId] = useState<string>(() => props.viewId ?? 'all');
+  const [customViews, setCustomViews] = useState<CustomSavedView[]>([]);
+  const [peerPresenceAll, setPeerPresenceAll] = useState<RecordsPresenceEntry[]>([]);
+  const lastPresenceRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
   const [isNavDrawerOpen, setIsNavDrawerOpen] = useState(false);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [extraRows, setExtraRows] = useState<RecordRow[]>([]);
@@ -540,6 +580,24 @@ export function RecordsScreen(props: RecordsScreenProps) {
       setActiveListId(props.listId);
     }
   }, [props.listId]);
+
+  useEffect(() => {
+    setActiveViewId(props.viewId ?? 'all');
+  }, [props.viewId, activeListId]);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(`otis:records-views:${props.userId}:${props.workspaceId}:${activeListId}`);
+      if (!raw) {
+        setCustomViews([]);
+        return;
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      setCustomViews(Array.isArray(parsed) ? (parsed as CustomSavedView[]).slice(0, 8) : []);
+    } catch {
+      setCustomViews([]);
+    }
+  }, [props.userId, props.workspaceId, activeListId]);
 
   // Reset server search/filter when workspace or active list changes.
   useEffect(() => {
@@ -676,16 +734,79 @@ export function RecordsScreen(props: RecordsScreenProps) {
   const effectiveSearch = isCompleteLocal ? searchInput.trim() : serverSearch;
   const effectiveStatus = isCompleteLocal ? statusFilter : serverStatusFilter;
 
+  const builtInViews = useMemo(() => {
+    const views: Array<{ id: string; name: string; custom?: boolean }> = [{ id: 'all', name: 'All' }];
+    if (activeListId === 'leads') {
+      views.push(
+        { id: 'warm_hot', name: 'Warm & Hot' },
+        { id: 'mine', name: 'Assigned to me' },
+        { id: 'missing_contact', name: 'Missing contact' },
+      );
+    } else if (activeListId === 'tasks') {
+      views.push(
+        { id: 'open', name: 'Open' },
+        { id: 'overdue', name: 'Overdue' },
+        { id: 'mine', name: 'Assigned to me' },
+      );
+    } else if (draft.columns.some((c) => c.id === 'assignee' || c.id === 'assignee_user_id')) {
+      views.push({ id: 'mine', name: 'Assigned to me' });
+    }
+    for (const cv of customViews) {
+      views.push({ id: cv.id, name: cv.name, custom: true });
+    }
+    return views;
+  }, [activeListId, draft.columns, customViews]);
+
   const filteredRows = useMemo(() => {
     const activeRows = draft.rows.filter((r) => !draft.removedIds.has(r.id));
-    if (!isCompleteLocal) return activeRows;
+    const applyBuiltInView = (list: OverlayRow[]): OverlayRow[] => {
+      if (activeViewId === 'warm_hot') {
+        return list.filter((row) => {
+          const st = String(row.cells['status'] ?? row.record_cells?.['status']?.value ?? '').trim().toLowerCase();
+          return st === 'warm' || st === 'hot';
+        });
+      }
+      if (activeViewId === 'open') {
+        return list.filter((row) => {
+          const st = String(row.cells['status'] ?? row.record_cells?.['status']?.value ?? '').trim().toLowerCase();
+          return st !== 'done' && st !== 'cancelled' && st !== 'completed';
+        });
+      }
+      if (activeViewId === 'overdue') {
+        return list.filter((row) => {
+          const st = String(row.cells['status'] ?? row.record_cells?.['status']?.value ?? '').trim().toLowerCase();
+          if (['done', 'cancelled', 'completed', 'won'].includes(st)) return false;
+          const dueText = String(row.cells['due'] ?? '');
+          return isLocalDateOverdue(dueText);
+        });
+      }
+      if (activeViewId === 'mine') {
+        const myName = (props.members[props.userId] ?? '').trim().toLowerCase();
+        return list.filter((row) => {
+          const semantic = row.record_cells?.['assignee']?.value ?? row.record_cells?.['assignee_user_id']?.value;
+          if (semantic === props.userId) return true;
+          const text = String(row.cells['assignee'] ?? row.cells['assignee_user_id'] ?? '').trim().toLowerCase();
+          return Boolean(myName && text === myName);
+        });
+      }
+      if (activeViewId === 'missing_contact') {
+        return list.filter((row) => {
+          const phone = String(row.cells['phone'] ?? '').trim();
+          const email = String(row.cells['email'] ?? '').trim();
+          return !phone && !email;
+        });
+      }
+      return list;
+    };
+
+    if (!isCompleteLocal) return applyBuiltInView(activeRows);
 
     const searchNeedle = searchInput.trim().toLowerCase();
     const statusNeedle = statusFilter ? statusFilter.trim().toLowerCase() : null;
 
-    let matching = activeRows;
+    let matching = applyBuiltInView(activeRows);
     if (statusNeedle || searchNeedle) {
-      matching = activeRows.filter((row) => {
+      matching = matching.filter((row) => {
         if (statusNeedle) {
           const rowStatus = String(row.cells['status'] ?? row.record_cells?.['status']?.value ?? '').trim().toLowerCase();
           if (rowStatus !== statusNeedle) return false;
@@ -711,7 +832,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
       return provisional.length > 0 ? [...provisional, ...saved] : saved;
     }
     return [...matching].sort((a, b) => compareOverlayRows(a, b, sortCol, sort.column, sort.dir));
-  }, [draft.rows, draft.removedIds, isCompleteLocal, searchInput, statusFilter, columnById, sort, serverSort]);
+  }, [draft.rows, draft.removedIds, isCompleteLocal, searchInput, statusFilter, activeViewId, props.members, props.userId, columnById, sort, serverSort]);
 
   // Changed rows the active search/status excludes stay pinned with an explanation.
   const pinnedRows = useMemo(() => {
@@ -1488,6 +1609,165 @@ export function RecordsScreen(props: RecordsScreenProps) {
     setSelectedIds([]);
   }, [draft.removeRow]);
 
+  const handleAskOtisSelection = useCallback(() => {
+    const ids = selectedIdsRef.current;
+    if (ids.length === 0) return;
+    const primaryCol = visibleColumnsRef.current[0]?.id ?? 'name';
+    const picked = filteredRowsRef.current
+      .filter((r) => ids.includes(r.id))
+      .slice(0, 10)
+      .map((r) => r.cells[primaryCol] || r.id);
+    const listLabel = activeServerListRef.current?.name ?? activeListIdRef.current;
+    setSuggestedQuestion(
+      `Review these ${ids.length} selected items from ${listLabel} (${picked.join(', ')}${ids.length > 10 ? '…' : ''}): summarize status, flag overdue or missing details, and suggest next steps.`,
+    );
+    setIsAskOtisOpen(true);
+  }, []);
+
+  const handleAskOtisRow = useCallback((rowId: string, prompt?: string) => {
+    const row = rowsRef.current.find((r) => r.id === rowId);
+    const primaryCol = visibleColumnsRef.current[0]?.id ?? 'name';
+    const label = row?.cells[primaryCol] || rowId;
+    setSuggestedQuestion(
+      prompt ?? `Show me everything on ${label}. Read the saved client file and include sources. Client reference: ${rowId}`,
+    );
+    setIsAskOtisOpen(true);
+  }, []);
+
+  const handleDuplicateRow = useCallback((rowId: string) => {
+    const row = rowsRef.current.find((r) => r.id === rowId);
+    if (!row) return;
+    const kind = listKindOf(activeServerListRef.current?.source_kind, 'custom');
+    const newRowId = `row_${crypto.randomUUID()}`;
+    const rowRef: RecordRef = { kind, id: newRowId };
+    const cols = visibleColumnsRef.current.filter((c) => c.type !== 'calculation' && c.capabilities?.editable !== false);
+    const primaryCol = cols[0]?.id ?? 'name';
+    const initialValues: Record<string, RecordValue> = {};
+    const ops: RecordEdit[] = [];
+    for (const col of cols) {
+      const rawVal = row.record_cells?.[col.id]?.value ?? row.cells[col.id];
+      if (rawVal === undefined || rawVal === null || rawVal === '') continue;
+      if (col.id === primaryCol || col.id === 'name' || col.id === 'title') {
+        initialValues[col.id] = `${String(row.cells[col.id] ?? rawVal)} (copy)`;
+      } else {
+        ops.push({
+          op: 'cell.set',
+          op_id: `op_dup_${crypto.randomUUID().slice(0, 8)}`,
+          row_ref: rowRef,
+          column_id: col.id,
+          value: rawVal,
+        });
+      }
+    }
+    draft.stageOps('Duplicate row', [
+      {
+        op: 'row.create',
+        op_id: `op_row_${crypto.randomUUID().slice(0, 8)}`,
+        list_id: activeListIdRef.current,
+        row_ref: rowRef,
+        ...(Object.keys(initialValues).length > 0 ? { initial_values: initialValues } : {}),
+      },
+      ...ops,
+    ]);
+    toast('Duplicated row in draft — Save to commit');
+  }, [draft.stageOps]);
+
+  const handleExportCsv = useCallback(() => {
+    const listName = activeServerListRef.current?.name ?? activeListIdRef.current;
+    const csv = buildSafeCsv(visibleColumnsRef.current, filteredRowsRef.current);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `${listName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'records'}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+    toast.success(`Exported ${filteredRowsRef.current.length} rows to CSV`);
+  }, []);
+
+  const handleSelectView = useCallback((viewId: string) => {
+    setActiveViewId(viewId);
+    const custom = customViews.find((v) => v.id === viewId);
+    if (custom) {
+      setSearchInput(custom.search);
+      setStatusFilter(custom.statusFilter);
+      setSorts((prev) => ({ ...prev, [activeListId]: custom.sort }));
+      setHiddenColumns(new Set(custom.hiddenColumns));
+    } else if (viewId === 'all') {
+      setSearchInput('');
+      setStatusFilter(null);
+    }
+    props.onNavigateToList?.(props.workspaceId, activeListId, true, viewId === 'all' ? null : viewId);
+  }, [customViews, activeListId, props.onNavigateToList, props.workspaceId]);
+
+  const handleSaveCurrentView = useCallback(() => {
+    const name = window.prompt('Name this saved view:');
+    const trimmed = name?.trim();
+    if (!trimmed) return;
+    const nextView: CustomSavedView = {
+      id: `view_${crypto.randomUUID().slice(0, 8)}`,
+      name: trimmed.slice(0, 32),
+      search: searchInput,
+      statusFilter,
+      sort,
+      hiddenColumns: [...hiddenColumns],
+    };
+    const updated = [...customViews, nextView].slice(-8);
+    setCustomViews(updated);
+    setActiveViewId(nextView.id);
+    try {
+      localStorage.setItem(
+        `otis:records-views:${props.userId}:${props.workspaceId}:${activeListId}`,
+        JSON.stringify(updated),
+      );
+    } catch {
+      // Best effort.
+    }
+    props.onNavigateToList?.(props.workspaceId, activeListId, true, nextView.id);
+    toast.success(`Saved view "${nextView.name}"`);
+  }, [searchInput, statusFilter, sort, hiddenColumns, customViews, props.userId, props.workspaceId, activeListId, props.onNavigateToList]);
+
+  const handleDeleteCustomView = useCallback((viewId: string) => {
+    const updated = customViews.filter((v) => v.id !== viewId);
+    setCustomViews(updated);
+    if (activeViewId === viewId) {
+      setActiveViewId('all');
+      props.onNavigateToList?.(props.workspaceId, activeListId, true, null);
+    }
+    try {
+      localStorage.setItem(
+        `otis:records-views:${props.userId}:${props.workspaceId}:${activeListId}`,
+        JSON.stringify(updated),
+      );
+    } catch {
+      // Best effort.
+    }
+  }, [customViews, activeViewId, props.userId, props.workspaceId, activeListId, props.onNavigateToList]);
+
+  const handleGridFocusCellChange = useCallback(
+    (cell: { rowId: string; columnId: string; editing: boolean } | null) => {
+      if (typeof globalThis.EventSource === 'undefined') return;
+      const listIdNow = activeListIdRef.current;
+      const nextKey = cell ? `${listIdNow}:${cell.rowId}:${cell.columnId}:${cell.editing ? 1 : 0}` : `${listIdNow}:clear`;
+      const now = Date.now();
+      const prev = lastPresenceRef.current;
+      if (prev.key === nextKey && now - prev.at < 15_000) return;
+      if (!cell?.editing && now - prev.at < 2500 && prev.key.startsWith(`${listIdNow}:`)) return;
+      lastPresenceRef.current = { key: nextKey, at: now };
+      void api.updateRecordsPresence(props.workspaceId, {
+        list_id: listIdNow,
+        row_id: cell?.rowId ?? null,
+        column_id: cell?.columnId ?? null,
+        editing: Boolean(cell?.editing),
+      }).catch(() => {
+        // Ephemeral presence is best effort; zero user disruption.
+      });
+    },
+    [props.workspaceId],
+  );
+
   const handleRestoreVersion = useCallback(async (historyId: string) => {
     if (undoingId) return;
     setUndoingId(historyId);
@@ -1628,6 +1908,17 @@ export function RecordsScreen(props: RecordsScreenProps) {
           // Malformed SSE frame: ignore and let next event or catch-up handle it.
         }
       });
+      es.addEventListener('records_presence', (ev) => {
+        if (closed) return;
+        try {
+          const payload = JSON.parse((ev as MessageEvent<string>).data) as RecordsStreamPresenceEvent;
+          if (Array.isArray(payload.peers)) {
+            setPeerPresenceAll(payload.peers);
+          }
+        } catch {
+          // Malformed presence frame: ignore.
+        }
+      });
       es.addEventListener('membership_revoked', () => {
         if (closed) return;
         setLiveStatus('closed');
@@ -1670,8 +1961,54 @@ export function RecordsScreen(props: RecordsScreenProps) {
       document.removeEventListener('visibilitychange', onVisibility);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       source?.close();
+      void api.updateRecordsPresence(props.workspaceId, { leaving: true }).catch(() => {});
     };
   }, [props.workspaceId, applyCachePatch, refreshQuietly]);
+
+  const activeListPeers = useMemo(
+    () => peerPresenceAll.filter((p) => p.user_id !== props.userId && p.list_id === activeListId),
+    [peerPresenceAll, props.userId, activeListId],
+  );
+  const peerViewingNames = useMemo(
+    () => [...new Set(activeListPeers.map((p) => p.display_name || props.members[p.user_id] || 'Teammate'))],
+    [activeListPeers, props.members],
+  );
+
+  // Global keyboard shortcuts matching Chat shell: Ctrl+K, Alt+N, Alt+I, ?.
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsUnifiedSearchOpen(true);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target && (
+          target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable
+        ),
+      );
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        props.onNavigate(props.workspaceId, null);
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        props.onNavigate(props.workspaceId, null);
+        return;
+      }
+      if (!isEditable && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [props.onNavigate, props.workspaceId]);
 
   useEffect(() => {
     const region = gridRegionRef.current;
@@ -2012,6 +2349,7 @@ export function RecordsScreen(props: RecordsScreenProps) {
           onOpenAddColumn={() => setIsAddColumnOpen(true)}
           onAddRow={handleAddRow}
           selectionCount={selectedIds.length}
+          onAskOtisSelection={handleAskOtisSelection}
           onCopySelection={() => void handleCopySelection()}
           onRemoveSelection={handleRemoveSelection}
           onClearSelection={() => setSelectedIds([])}
@@ -2019,11 +2357,20 @@ export function RecordsScreen(props: RecordsScreenProps) {
           copyFeedback={copyFeedback}
           onOpenHistory={handleOpenHistory}
           onOpenDuplicates={() => setIsDuplicatesOpen(true)}
+          onOpenImport={() => setIsImportOpen(true)}
+          onExportCsv={handleExportCsv}
           onRefresh={invalidateRecords}
           isRefreshing={recordsQuery.isFetching}
           autoSave={autoSave}
           onToggleAutoSave={handleToggleAutoSave}
           liveStatus={typeof globalThis.EventSource !== 'undefined' ? liveStatus : undefined}
+          peerViewingCount={peerViewingNames.length}
+          peerViewingNames={peerViewingNames}
+          views={builtInViews}
+          activeViewId={activeViewId}
+          onSelectView={handleSelectView}
+          onSaveCurrentView={handleSaveCurrentView}
+          onDeleteCustomView={handleDeleteCustomView}
         />
 
         <RecordsEditBar
@@ -2109,27 +2456,18 @@ export function RecordsScreen(props: RecordsScreenProps) {
                   </div>
                 )}
                 {viewMode === 'grid' ? (
-                  <GridErrorBoundary
-                    fallback={
-                      <RecordsTable
-                        columns={visibleColumns}
-                        rows={displayRows}
-                        dirtyCells={dirtyCells}
-                        onCellChange={handleCellChange}
-                        onDeleteRow={handleDeleteRow}
-                        onSortColumn={handleSortColumn}
-                        onHideColumn={handleHideColumn}
-                        onSelectRow={handleOpenRow}
-                        onSelectionChange={handleSelectionChange}
-                      />
-                    }
-                  >
+                  <GridErrorBoundary onSwitchCards={() => setViewMode('cards')}>
                     <Suspense fallback={<div role="status" className="p-4 text-xs text-subtle">Loading spreadsheet…</div>}>
                       <RecordsGridLazy
                         columns={visibleColumns}
                         rows={displayRows}
                         dirtyCells={dirtyCells}
                         recentPeerCells={recentPeerCells}
+                        peerPresence={activeListPeers}
+                        onFocusCellChange={handleGridFocusCellChange}
+                        onAskOtisRow={handleAskOtisRow}
+                        onDuplicateRow={handleDuplicateRow}
+                        onDeleteRow={handleDeleteRow}
                         sort={sort}
                         members={props.members}
                         totalRows={listTotal}
@@ -2277,87 +2615,90 @@ export function RecordsScreen(props: RecordsScreenProps) {
         />
       )}
 
-      {renameTarget && (
-        <Overlay label="Rename conversation" className="otis-overlay--dialog" onClose={() => setRenameTarget(null)}>
-          <div className="otis-dialog-card">
-            <header className="otis-dialog-card__header">
-              <h2 className="text-base font-medium">Rename conversation</h2>
-              <Button variant="ghost" size="icon" type="button" className="otis-iconbutton" aria-label="Close" onClick={() => setRenameTarget(null)}>
-                <CloseIcon />
-              </Button>
-            </header>
-            <form className="otis-dialog-card__body" onSubmit={(e) => { e.preventDefault(); void handleConfirmRename(); }}>
-              <div>
-                <label htmlFor="rename-chat-input" className="text-sm font-medium">Conversation title</label>
-                <Input
-                  id="rename-chat-input"
-                  value={renameTitle}
-                  onChange={(e) => setRenameTitle(e.target.value)}
-                  className="mt-1"
-                />
-              </div>
-              <footer className="otis-dialog-card__footer">
-                <Button variant="ghost" size="sm" type="button" onClick={() => setRenameTarget(null)}>Cancel</Button>
-                <Button size="sm" type="submit" disabled={renamingChat || !renameTitle.trim()}>{renamingChat ? 'Saving…' : 'Save'}</Button>
-              </footer>
-            </form>
-          </div>
-        </Overlay>
+      <WorkspaceShellDialogs
+        renameTarget={renameTarget}
+        renameTitle={renameTitle}
+        renamingChat={renamingChat}
+        onRenameTitleChange={setRenameTitle}
+        onCloseRename={() => setRenameTarget(null)}
+        onConfirmRename={() => void handleConfirmRename()}
+        deleteTarget={deleteTarget}
+        deletingChat={deletingChat}
+        onCloseDelete={() => setDeleteTarget(null)}
+        onConfirmDelete={() => void handleConfirmDelete()}
+        createWorkspaceOpen={createWorkspaceOpen}
+        newWorkspaceName={newWorkspaceName}
+        creatingWs={creatingWs}
+        onNewWorkspaceNameChange={setNewWorkspaceName}
+        onCloseCreateWorkspace={() => setCreateWorkspaceOpen(false)}
+        onConfirmCreateWorkspace={() => void handleConfirmCreateWorkspace()}
+        shortcutsOpen={shortcutsOpen}
+        onCloseShortcuts={() => setShortcutsOpen(false)}
+      />
+
+      {activeList && (
+        <RecordsImportDialog
+          open={isImportOpen}
+          workspaceId={props.workspaceId}
+          listId={activeListId}
+          listName={activeList.name}
+          listKind={listKind}
+          columns={draft.columns}
+          existingRows={base.rows}
+          onClose={() => setIsImportOpen(false)}
+          onImported={() => invalidateRecords()}
+        />
       )}
 
-      {deleteTarget && (
-        <Overlay label="Delete conversation" className="otis-overlay--dialog" onClose={() => setDeleteTarget(null)}>
-          <div className="otis-dialog-card">
-            <header className="otis-dialog-card__header">
-              <h2 className="text-base font-medium">Delete conversation</h2>
-              <Button variant="ghost" size="icon" type="button" className="otis-iconbutton" aria-label="Close" onClick={() => setDeleteTarget(null)}>
-                <CloseIcon />
-              </Button>
-            </header>
-            <div className="otis-dialog-card__body">
-              <p className="text-sm text-muted-foreground">Are you sure you want to delete &ldquo;{deleteTarget.title || 'Untitled conversation'}&rdquo;? This conversation cannot be restored.</p>
-              <footer className="otis-dialog-card__footer">
-                <Button variant="ghost" size="sm" type="button" onClick={() => setDeleteTarget(null)}>Cancel</Button>
-                <Button variant="destructive" size="sm" type="button" disabled={deletingChat} onClick={() => void handleConfirmDelete()}>{deletingChat ? 'Deleting…' : 'Delete'}</Button>
-              </footer>
-            </div>
-          </div>
-        </Overlay>
+      {followUpsOpen && (
+        <FollowUps
+          workspaceId={props.workspaceId}
+          userId={props.userId}
+          open={followUpsOpen}
+          onClose={() => setFollowUpsOpen(false)}
+        />
       )}
 
-      {createWorkspaceOpen && (
-        <Overlay label="Create workspace" className="otis-overlay--dialog" onClose={() => setCreateWorkspaceOpen(false)}>
-          <div className="otis-dialog-card">
-            <header className="otis-dialog-card__header">
-              <h2 className="text-base font-medium">Create workspace</h2>
-              <Button variant="ghost" size="icon" type="button" className="otis-iconbutton" aria-label="Close" onClick={() => setCreateWorkspaceOpen(false)}>
-                <CloseIcon />
-              </Button>
-            </header>
-            <form className="otis-dialog-card__body" onSubmit={(e) => { e.preventDefault(); void handleConfirmCreateWorkspace(); }}>
-              <div>
-                <label htmlFor="new-ws-input" className="text-sm font-medium">Workspace name</label>
-                <Input
-                  id="new-ws-input"
-                  value={newWorkspaceName}
-                  onChange={(e) => setNewWorkspaceName(e.target.value)}
-                  placeholder="e.g. Acme Studio"
-                  className="mt-1"
-                />
-              </div>
-              <footer className="otis-dialog-card__footer">
-                <Button variant="ghost" size="sm" type="button" onClick={() => setCreateWorkspaceOpen(false)}>Cancel</Button>
-                <Button size="sm" type="submit" disabled={creatingWs || !newWorkspaceName.trim()}>{creatingWs ? 'Creating…' : 'Create'}</Button>
-              </footer>
-            </form>
-          </div>
-        </Overlay>
+      {savedMemoryOpen && (
+        <SavedMemorySheet
+          workspaceId={props.workspaceId}
+          open={savedMemoryOpen}
+          onClose={() => setSavedMemoryOpen(false)}
+          onOpenChat={(chatId) => {
+            setSavedMemoryOpen(false);
+            props.onNavigate(props.workspaceId, chatId);
+          }}
+          onOpenClient={(entityId) => {
+            setSavedMemoryOpen(false);
+            const existingRow = draft.rows.find((r) => r.id === entityId);
+            setSelectedRowForEditor(existingRow ?? { id: entityId, source: 'entity', cells: {} });
+          }}
+        />
+      )}
+
+      {historySearchOpen && (
+        <WorkspaceHistorySearch
+          workspaceId={props.workspaceId}
+          open={historySearchOpen}
+          onClose={() => setHistorySearchOpen(false)}
+          onOpenChat={(id) => {
+            setHistorySearchOpen(false);
+            props.onNavigate(props.workspaceId, id);
+          }}
+          members={props.members}
+        />
       )}
 
       <UnifiedSearchDialog
         open={isUnifiedSearchOpen}
         onClose={() => setIsUnifiedSearchOpen(false)}
         workspaceId={props.workspaceId}
+        onNewChat={() => props.onNavigate(props.workspaceId, null)}
+        onOpenFollowUps={() => setFollowUpsOpen(true)}
+        onOpenSavedMemory={() => setSavedMemoryOpen(true)}
+        onOpenHistorySearch={() => setHistorySearchOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
         onSelectResult={(item) => {
           setIsUnifiedSearchOpen(false);
           if (item.category === 'chat') {

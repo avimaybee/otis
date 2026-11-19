@@ -1,12 +1,39 @@
 /**
  * Duplicate Entity Detection Route
- * GET /api/workspaces/:workspaceId/duplicates
+ * GET /api/workspaces/:workspaceId/duplicates[?entity_id=...]
+ *
+ * Prioritizes deterministic shared normalized phone/email contact evidence
+ * ahead of fuzzy name similarity, without the old alphabetical first-100 cap.
  */
 
 import { normalizeName, levenshteinDistance } from '@otis/ledger';
 import type { Env } from '../index.js';
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
 import { requireWorkspaceScope } from './scope.js';
+
+interface EntitySummary {
+  id: string;
+  name: string;
+  kind?: string | null;
+  status?: string | null;
+  company?: string | null;
+}
+
+interface DuplicateCandidate {
+  entity_a: EntitySummary;
+  entity_b: EntitySummary;
+  similarity: number;
+  reason: string;
+  evidence_kind?: 'phone' | 'email' | 'name';
+}
+
+const MAX_SCAN_ENTITIES = 500;
+
+function normalizeContactValue(method: string, raw: string): string {
+  if (method === 'email') return raw.trim().toLowerCase();
+  const digits = raw.replace(/[^\d]/g, '');
+  return digits.length >= 7 ? digits : '';
+}
 
 export async function handleGetDuplicates(
   request: Request,
@@ -17,9 +44,12 @@ export async function handleGetDuplicates(
   const scope = await requireWorkspaceScope(request, env.DB, workspaceId, requestId);
   if (scope instanceof Response) return scope;
 
+  const url = new URL(request.url);
+  const focusEntityId = url.searchParams.get('entity_id')?.trim() || null;
+
   try {
-    const { results: allEntities } = await env.DB
-      .prepare(
+    const [entitiesRes, contactsRes] = await Promise.all([
+      env.DB.prepare(
         `SELECT id, name, kind, status,
                 (SELECT value_text FROM entity_state s WHERE s.workspace_id = entities.workspace_id AND s.entity_id = entities.id AND s.field_name = 'company' AND s.state = 'clear') AS company
          FROM entities
@@ -29,47 +59,141 @@ export async function handleGetDuplicates(
              WHERE redirect.workspace_id = entities.workspace_id
                AND redirect.source_entity_id = entities.id
            )
-         ORDER BY name ASC LIMIT 100`,
+         ORDER BY updated_at DESC, name ASC LIMIT ?`,
       )
-      .bind(workspaceId)
-      .all<{ id: string; name: string; kind?: string | null; status?: string | null; company?: string | null }>();
+        .bind(workspaceId, MAX_SCAN_ENTITIES + 1)
+        .all<EntitySummary>(),
+      env.DB.prepare(
+        `SELECT entity_id, method, comparison_key, value
+         FROM entity_contacts
+         WHERE workspace_id = ? AND state = 'active'`,
+      )
+        .bind(workspaceId)
+        .all<{ entity_id: string; method: string; comparison_key: string | null; value: string }>(),
+    ]);
 
-    const candidates: Array<{
-      entity_a: { id: string; name: string; kind?: string | null; status?: string | null; company?: string | null };
-      entity_b: { id: string; name: string; kind?: string | null; status?: string | null; company?: string | null };
-      similarity: number;
-      reason: string;
-    }> = [];
+    const rawEntities = entitiesRes.results ?? [];
+    const truncated = rawEntities.length > MAX_SCAN_ENTITIES;
+    const ents = truncated ? rawEntities.slice(0, MAX_SCAN_ENTITIES) : rawEntities;
+    const byId = new Map(ents.map((e) => [e.id, e]));
 
-    const ents = allEntities ?? [];
-    for (let i = 0; i < ents.length; i++) {
-      for (let j = i + 1; j < ents.length; j++) {
-        const ea = ents[i]!;
-        const eb = ents[j]!;
-        const normA = normalizeName(ea.name);
-        const normB = normalizeName(eb.name);
-        if (!normA || !normB) continue;
+    // Ensure a specifically focused entity is included even on very large workspaces.
+    if (focusEntityId && !byId.has(focusEntityId)) {
+      const focused = await env.DB.prepare(
+        `SELECT id, name, kind, status,
+                (SELECT value_text FROM entity_state s WHERE s.workspace_id = entities.workspace_id AND s.entity_id = entities.id AND s.field_name = 'company' AND s.state = 'clear') AS company
+         FROM entities
+         WHERE workspace_id = ? AND id = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM entity_redirects redirect
+             WHERE redirect.workspace_id = entities.workspace_id
+               AND redirect.source_entity_id = entities.id
+           )`,
+      )
+        .bind(workspaceId, focusEntityId)
+        .first<EntitySummary>();
+      if (focused) {
+        ents.unshift(focused);
+        byId.set(focused.id, focused);
+      }
+    }
 
-        const maxLen = Math.max(normA.length, normB.length);
-        const dist = levenshteinDistance(normA, normB);
-        const score = 1 - dist / maxLen;
+    const pairMap = new Map<string, DuplicateCandidate>();
+    const addCandidate = (a: EntitySummary, b: EntitySummary, similarity: number, reason: string, evidenceKind: 'phone' | 'email' | 'name') => {
+      if (a.id === b.id) return;
+      if (focusEntityId && a.id !== focusEntityId && b.id !== focusEntityId) return;
+      const [first, second] = a.id < b.id ? [a, b] : [b, a];
+      const key = `${first.id}::${second.id}`;
+      const existing = pairMap.get(key);
+      if (!existing || similarity > existing.similarity) {
+        pairMap.set(key, {
+          entity_a: first,
+          entity_b: second,
+          similarity,
+          reason,
+          evidence_kind: evidenceKind,
+        });
+      }
+    };
 
-        const isSubstring = (normA.length >= 3 && normB.includes(normA)) || (normB.length >= 3 && normA.includes(normB));
-
-        if (score >= 0.75 || (isSubstring && Math.abs(normA.length - normB.length) <= 5)) {
-          candidates.push({
-            entity_a: ea,
-            entity_b: eb,
-            similarity: Math.round(Math.max(score, isSubstring ? 0.8 : 0) * 100) / 100,
-            reason: score >= 0.9 ? 'Nearly identical names' : isSubstring ? 'Name variation or suffix' : 'Similar spelling',
-          });
+    // 1. Deterministic shared phone/email matches (highest confidence).
+    const contactGroups = new Map<string, { method: 'phone' | 'email'; entityIds: Set<string> }>();
+    for (const row of contactsRes.results ?? []) {
+      if (!byId.has(row.entity_id)) continue;
+      const method = row.method === 'email' ? 'email' : row.method === 'phone' || row.method === 'whatsapp' ? 'phone' : null;
+      if (!method) continue;
+      const norm = normalizeContactValue(method, row.comparison_key || row.value);
+      if (!norm) continue;
+      const groupKey = `${method}:${norm}`;
+      let group = contactGroups.get(groupKey);
+      if (!group) {
+        group = { method, entityIds: new Set() };
+        contactGroups.set(groupKey, group);
+      }
+      group.entityIds.add(row.entity_id);
+    }
+    for (const { method, entityIds } of contactGroups.values()) {
+      if (entityIds.size < 2) continue;
+      const ids = [...entityIds];
+      for (let i = 0; i < ids.length; i++) {
+        for (let j = i + 1; j < ids.length; j++) {
+          const ea = byId.get(ids[i]!);
+          const eb = byId.get(ids[j]!);
+          if (!ea || !eb) continue;
+          addCandidate(
+            ea,
+            eb,
+            1,
+            method === 'phone' ? 'Shared phone number' : 'Shared email address',
+            method,
+          );
         }
       }
     }
 
+    // 2. Fuzzy name similarity (secondary proposals, never identity proof on its own).
+    const normNames = ents.map((e) => normalizeName(e.name));
+    for (let i = 0; i < ents.length; i++) {
+      const ea = ents[i]!;
+      const normA = normNames[i]!;
+      if (!normA) continue;
+      if (focusEntityId && ea.id !== focusEntityId) continue;
+
+      const startJ = focusEntityId ? 0 : i + 1;
+      for (let j = startJ; j < ents.length; j++) {
+        if (i === j) continue;
+        const eb = ents[j]!;
+        const normB = normNames[j]!;
+        if (!normB) continue;
+
+        const maxLen = Math.max(normA.length, normB.length);
+        const dist = levenshteinDistance(normA, normB);
+        const score = 1 - dist / maxLen;
+        const isSubstring = (normA.length >= 3 && normB.includes(normA)) || (normB.length >= 3 && normA.includes(normB));
+
+        if (score >= 0.75 || (isSubstring && Math.abs(normA.length - normB.length) <= 5)) {
+          const sim = Math.round(Math.max(score, isSubstring ? 0.8 : 0) * 100) / 100;
+          addCandidate(
+            ea,
+            eb,
+            sim,
+            score >= 0.9 ? 'Nearly identical names' : isSubstring ? 'Name variation or suffix' : 'Similar spelling',
+            'name',
+          );
+        }
+      }
+    }
+
+    const candidates = [...pairMap.values()].sort((a, b) => {
+      if (b.similarity !== a.similarity) return b.similarity - a.similarity;
+      return a.entity_a.name.localeCompare(b.entity_a.name);
+    });
+
     return jsonSuccess({
-      candidates: candidates.slice(0, 20),
+      candidates: candidates.slice(0, 25),
       total_candidates: candidates.length,
+      scanned_entities: ents.length,
+      truncated,
     }, 200, { 'x-request-id': requestId });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);

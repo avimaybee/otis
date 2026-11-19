@@ -4,7 +4,18 @@
  * preserved (stop is not undo).
  */
 
-import type { MemorySourceReference, PendingClarification, PublicActivity, RunActionSummary, RunBatchResponse, RunDetailResponse, RunStepSummary, RunUsageSummary } from '@otis/contracts';
+import type {
+  MemorySourceReference,
+  PendingClarification,
+  PublicActivity,
+  RunActionSummary,
+  RunBatchResponse,
+  RunDetailResponse,
+  RunDraftSummary,
+  RunEvidenceReference,
+  RunStepSummary,
+  RunUsageSummary,
+} from '@otis/contracts';
 import type { AgentRun } from '@otis/contracts';
 import { DOMAIN_BOUNDS } from '@otis/contracts';
 import { retryRun, stopRun, ActorError } from '../actor/dispatch.js';
@@ -114,6 +125,201 @@ function mapSourceRow(row: { id: string; provenance: 'stated' | 'inferred'; obse
   };
 }
 
+/** Collects draft IDs and grounded non-memory references directly from persisted run steps. */
+function collectRunStepRefs(steps: RunStepSummary[]): {
+  draftIds: Array<{ draftId: string; actionId: string }>;
+  entityIds: string[];
+  messageRefs: Array<{ messageId: string; chatId: string | null; label: string }>;
+  documentRefs: Array<{ documentId: string; label: string }>;
+} {
+  const draftIds: Array<{ draftId: string; actionId: string }> = [];
+  const seenDrafts = new Set<string>();
+  const entityIds: string[] = [];
+  const seenEntities = new Set<string>();
+  const messageRefs: Array<{ messageId: string; chatId: string | null; label: string }> = [];
+  const seenMessages = new Set<string>();
+  const documentRefs: Array<{ documentId: string; label: string }> = [];
+  const seenDocs = new Set<string>();
+
+  const addEntity = (id: unknown) => {
+    if (typeof id === 'string' && id.trim() && !seenEntities.has(id) && entityIds.length < 10) {
+      seenEntities.add(id);
+      entityIds.push(id);
+    }
+  };
+
+  for (const step of steps) {
+    const res = step.result as Record<string, unknown> | null;
+    if (!res || typeof res !== 'object') continue;
+    const data = (res['data'] && typeof res['data'] === 'object' ? res['data'] : res) as Record<string, unknown>;
+
+    if (step.tool_name === 'record_draft' || step.tool_name === 'mark_message_sent') {
+      const draftId =
+        typeof data['draft_id'] === 'string'
+          ? data['draft_id']
+          : Array.isArray(res['affected_resource_ids']) && typeof res['affected_resource_ids'][0] === 'string'
+            ? String(res['affected_resource_ids'][0])
+            : null;
+      if (draftId && !seenDrafts.has(draftId)) {
+        seenDrafts.add(draftId);
+        draftIds.push({ draftId, actionId: step.action_id ?? '' });
+      }
+      addEntity(data['entity_id']);
+      continue;
+    }
+
+    if (
+      step.tool_name === 'create_entity' ||
+      step.tool_name === 'rename_entity' ||
+      step.tool_name === 'set_field' ||
+      step.tool_name === 'set_fields' ||
+      step.tool_name === 'change_contact' ||
+      step.tool_name === 'log_event' ||
+      step.tool_name === 'create_task' ||
+      step.tool_name === 'resolve_conflict'
+    ) {
+      addEntity(data['entity_id']);
+      const affected = res['affected_resource_ids'];
+      if (Array.isArray(affected)) {
+        for (const item of affected) {
+          if (typeof item === 'string' && item.startsWith('ent_')) addEntity(item);
+        }
+      }
+      continue;
+    }
+
+    if (step.tool_name === 'query') {
+      const entityObj = data['entity'] as Record<string, unknown> | undefined;
+      if (entityObj && typeof entityObj === 'object') addEntity(entityObj['id']);
+      const rows = Array.isArray(data['rows']) ? data['rows'] : Array.isArray(data['items']) ? data['items'] : [];
+      for (const row of (rows as Array<Record<string, unknown>>).slice(0, 6)) {
+        if (!row || typeof row !== 'object') continue;
+        if (typeof row['entity_id'] === 'string') addEntity(row['entity_id']);
+        else if (typeof row['id'] === 'string' && row['id'].startsWith('ent_')) addEntity(row['id']);
+      }
+      continue;
+    }
+
+    if (step.tool_name === 'read_source') {
+      const msg = (data['message'] && typeof data['message'] === 'object' ? data['message'] : data) as Record<string, unknown>;
+      const msgId = typeof msg['message_id'] === 'string' ? msg['message_id'] : typeof msg['id'] === 'string' ? msg['id'] : null;
+      if (msgId && !seenMessages.has(msgId) && messageRefs.length < 6) {
+        seenMessages.add(msgId);
+        const chatId = typeof msg['chat_id'] === 'string' ? msg['chat_id'] : null;
+        const author = typeof msg['author_name'] === 'string' && msg['author_name'] ? msg['author_name'] : 'Chat message';
+        const datePart = typeof msg['created_at'] === 'string' ? msg['created_at'].slice(0, 10) : '';
+        messageRefs.push({ messageId: msgId, chatId, label: datePart ? `${author} · ${datePart}` : author });
+      }
+      continue;
+    }
+
+    if (step.tool_name === 'read_document' || step.tool_name === 'document_publish') {
+      const docObj = (data['document'] && typeof data['document'] === 'object' ? data['document'] : data) as Record<string, unknown>;
+      const docId = typeof docObj['id'] === 'string' ? docObj['id'] : typeof data['document_id'] === 'string' ? data['document_id'] : null;
+      if (docId && !seenDocs.has(docId) && documentRefs.length < 6) {
+        seenDocs.add(docId);
+        const title = typeof docObj['title'] === 'string' && docObj['title'].trim()
+          ? docObj['title'].trim()
+          : typeof docObj['filename'] === 'string' && docObj['filename'].trim()
+            ? docObj['filename'].trim()
+            : 'Document';
+        documentRefs.push({ documentId: docId, label: title });
+      }
+    }
+  }
+
+  return { draftIds, entityIds, messageRefs, documentRefs };
+}
+
+async function hydrateRunDrafts(
+  db: D1Database,
+  workspaceId: string,
+  pairs: Array<{ draftId: string; actionId: string }>,
+): Promise<Map<string, RunDraftSummary>> {
+  const map = new Map<string, RunDraftSummary>();
+  if (pairs.length === 0) return map;
+  const uniqueIds = [...new Set(pairs.map((p) => p.draftId))];
+  const actionByDraft = new Map(pairs.map((p) => [p.draftId, p.actionId]));
+  for (let offset = 0; offset < uniqueIds.length; offset += 90) {
+    const group = uniqueIds.slice(offset, offset + 90);
+    const placeholders = group.map(() => '?').join(',');
+    const rows = (
+      await db
+        .prepare(
+          `SELECT d.id, d.entity_id, d.channel, d.recipient_address, d.content_text, d.status, d.updated_at,
+                  e.name AS entity_name
+           FROM draft_projections d
+           LEFT JOIN entities e ON e.workspace_id = d.workspace_id AND e.id = d.entity_id
+           WHERE d.workspace_id = ? AND d.id IN (${placeholders})`,
+        )
+        .bind(workspaceId, ...group)
+        .all<Record<string, unknown>>()
+    ).results || [];
+    for (const row of rows) {
+      const draftId = String(row['id']);
+      const isSent = row['status'] === 'member_confirmed_sent';
+      map.set(draftId, {
+        draft_id: draftId,
+        action_id: actionByDraft.get(draftId) ?? '',
+        channel: String(row['channel'] ?? 'whatsapp'),
+        recipient_address: row['recipient_address'] ? String(row['recipient_address']) : null,
+        language: null,
+        content_text: String(row['content_text'] ?? ''),
+        entity_id: row['entity_id'] ? String(row['entity_id']) : null,
+        entity_name: row['entity_name'] ? String(row['entity_name']) : null,
+        status: isSent ? 'member_confirmed_sent' : 'draft',
+        sent_at: isSent && row['updated_at'] ? String(row['updated_at']) : null,
+      });
+    }
+  }
+  return map;
+}
+
+async function hydrateEntityNames(
+  db: D1Database,
+  workspaceId: string,
+  entityIds: string[],
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const unique = [...new Set(entityIds)];
+  if (unique.length === 0) return map;
+  for (let offset = 0; offset < unique.length; offset += 90) {
+    const group = unique.slice(offset, offset + 90);
+    const placeholders = group.map(() => '?').join(',');
+    const rows = (
+      await db
+        .prepare(`SELECT id, name FROM entities WHERE workspace_id = ? AND id IN (${placeholders})`)
+        .bind(workspaceId, ...group)
+        .all<{ id: string; name: string }>()
+    ).results || [];
+    for (const row of rows) map.set(row.id, row.name);
+  }
+  return map;
+}
+
+function buildRunReferences(
+  collected: ReturnType<typeof collectRunStepRefs>,
+  entityNames: Map<string, string>,
+  sources: MemorySourceReference[],
+): RunEvidenceReference[] {
+  const refs: RunEvidenceReference[] = [];
+  for (const entityId of collected.entityIds) {
+    const name = entityNames.get(entityId);
+    if (!name) continue;
+    refs.push({ kind: 'entity', id: entityId, label: name, entity_id: entityId });
+  }
+  for (const doc of collected.documentRefs) {
+    refs.push({ kind: 'document', id: doc.documentId, label: doc.label, document_id: doc.documentId });
+  }
+  for (const msg of collected.messageRefs) {
+    refs.push({ kind: 'message', id: msg.messageId, label: msg.label, chat_id: msg.chatId, message_id: msg.messageId });
+  }
+  for (const src of sources) {
+    refs.push({ kind: 'memory', id: src.memory_id, label: src.label, provenance: src.provenance });
+  }
+  return refs;
+}
+
 /**
  * GET /api/workspaces/:workspaceId/runs/:runId
  */
@@ -212,6 +418,18 @@ export async function handleGetRun(
       });
     }
   }
+
+  const stepRefs = collectRunStepRefs(steps);
+  const [draftMap, entityNames] = await Promise.all([
+    hydrateRunDrafts(env.DB, workspaceId, stepRefs.draftIds),
+    hydrateEntityNames(env.DB, workspaceId, stepRefs.entityIds),
+  ]);
+  const drafts = stepRefs.draftIds
+    .map((p) => draftMap.get(p.draftId))
+    .filter((d): d is RunDraftSummary => Boolean(d));
+  if (drafts.length > 0) body.drafts = drafts;
+  const refs = buildRunReferences(stepRefs, entityNames, body.sources);
+  if (refs.length > 0) body.references = refs;
 
   return jsonSuccess(body, 200, { 'x-request-id': requestId });
 }
@@ -429,9 +647,31 @@ export async function handleListRuns(
     for (const row of sourceRows) sourceById.set(row.id, mapSourceRow(row));
   }
 
+  const stepRefsByRun = new Map<string, ReturnType<typeof collectRunStepRefs>>();
+  const allDraftPairs: Array<{ draftId: string; actionId: string }> = [];
+  const allEntityIds: string[] = [];
+  for (const id of found) {
+    const collected = collectRunStepRefs(stepsByRun.get(id) ?? []);
+    stepRefsByRun.set(id, collected);
+    allDraftPairs.push(...collected.draftIds);
+    allEntityIds.push(...collected.entityIds);
+  }
+  const [batchDraftMap, batchEntityNames] = await Promise.all([
+    hydrateRunDrafts(env.DB, workspaceId, allDraftPairs),
+    hydrateEntityNames(env.DB, workspaceId, allEntityIds),
+  ]);
+
   const runs: RunDetailResponse[] = [];
   for (const id of found) {
     const run = runsById.get(id)!;
+    const sources = (memoryIdsByRun.get(id) ?? [])
+      .map((memoryId) => sourceById.get(memoryId))
+      .filter((source): source is MemorySourceReference => Boolean(source));
+    const collected = stepRefsByRun.get(id)!;
+    const drafts = collected.draftIds
+      .map((p) => batchDraftMap.get(p.draftId))
+      .filter((d): d is RunDraftSummary => Boolean(d));
+    const references = buildRunReferences(collected, batchEntityNames, sources);
     runs.push({
       run,
       steps: stepsByRun.get(id) ?? [],
@@ -439,9 +679,9 @@ export async function handleListRuns(
       activities: activitiesByRun.get(id) ?? [],
       pending_clarification: clarificationByRun.get(id) ?? null,
       status: run.status,
-      sources: (memoryIdsByRun.get(id) ?? [])
-        .map((memoryId) => sourceById.get(memoryId))
-        .filter((source): source is MemorySourceReference => Boolean(source)),
+      sources,
+      ...(drafts.length > 0 ? { drafts } : {}),
+      ...(references.length > 0 ? { references } : {}),
       usage: summarizeRunUsage(progressByRunId.get(id)),
     });
   }

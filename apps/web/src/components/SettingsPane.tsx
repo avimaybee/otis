@@ -5,6 +5,9 @@ import { CloseIcon, UserIcon, BriefcaseIcon, PanelLeftIcon, ArrowLeftIcon, LogOu
 import { Overlay } from './Overlay.js';
 import { ChoiceSelect } from './ui/select.js';
 import { TelegramConnection } from './TelegramConnection.js';
+import { ProviderConnection } from './ProviderConnection.js';
+import { FollowUps } from './FollowUps.js';
+import { SavedMemorySheet } from './SavedMemorySheet.js';
 import { Button } from './ui/button.js';
 import { Input } from './ui/input.js';
 import { Alert, AlertDescription } from './ui/alert.js';
@@ -24,6 +27,9 @@ export function SettingsPane({
   onWorkspaceRenamed,
   onWorkspaceDeleted,
   onWorkspaceCreated,
+  onOpenChat,
+  onOpenClient,
+  onInspectAction,
 }: {
   workspaceId: string;
   workspaceName: string;
@@ -39,6 +45,9 @@ export function SettingsPane({
   onWorkspaceRenamed?: (newName: string) => void;
   onWorkspaceDeleted?: () => void;
   onWorkspaceCreated?: (newId: string) => void;
+  onOpenChat?: (chatId: string, messageId?: string | null) => void;
+  onOpenClient?: (entityId: string) => void;
+  onInspectAction?: (actionId: string) => void;
 }) {
   const id = useId();
   const isOwner = currentUserRole === 'owner';
@@ -75,6 +84,11 @@ export function SettingsPane({
   const [workspaceError, setWorkspaceError] = useState('');
   const [modelsError, setModelsError] = useState('');
   const [providerOverrides, setProviderOverrides] = useState<Array<{ provider: 'gemini' | 'opencode_go'; label: string; status: string; hasPlatformFallback: boolean }>>([]);
+  const [memberTimezone, setMemberTimezone] = useState('');
+  const [savedMemberTimezone, setSavedMemberTimezone] = useState('');
+  const [briefSummary, setBriefSummary] = useState('');
+  const [followUpsOpen, setFollowUpsOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
 
   useEffect(() => {
     if (showCreateWs) {
@@ -95,8 +109,16 @@ export function SettingsPane({
     const live = () => liveScope.current === scope;
     setPersonalError('');
     try {
-      await api.memberSettings(workspaceId);
+      const res = await api.memberSettings(workspaceId);
       if (!live()) return;
+      const tz = res?.settings?.brief_timezone ?? '';
+      setMemberTimezone(tz);
+      setSavedMemberTimezone(tz);
+      if (res?.settings?.brief_enabled && res.settings.brief_local_time && res.settings.brief_timezone) {
+        setBriefSummary(`Daily brief enabled at ${res.settings.brief_local_time} (${res.settings.brief_timezone}) via ${res.settings.brief_channel}.`);
+      } else {
+        setBriefSummary('Daily brief is off. Ask Otis in chat anytime to set up your schedule.');
+      }
       setLoadedPersonal(true);
     } catch (err) {
       if (!live()) return;
@@ -209,6 +231,23 @@ export function SettingsPane({
       setBusy(null);
     }
   };
+  const saveMemberTimezone = async (nextZone: string) => {
+    const trimmed = nextZone.trim();
+    if (!trimmed || busy) return;
+    setBusy('timezone'); setMessage(''); setSaved('');
+    try {
+      const res = await api.updateMemberSettings(workspaceId, { brief_timezone: trimmed });
+      const resolved = res?.settings?.brief_timezone ?? trimmed;
+      setMemberTimezone(resolved);
+      setSavedMemberTimezone(resolved);
+      setSaved('Timezone saved');
+    } catch (err) {
+      handleError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const saveWorkspaceName = async () => {
     const trimmed = wsName.trim();
     if (!trimmed || trimmed === workspaceName || busy) return;
@@ -318,6 +357,7 @@ export function SettingsPane({
     finally { setBusy(null); }
   };
   return (
+    <>
     <Overlay label="Settings" className="otis-overlay--settings" onClose={onClose}>
       <section className="otis-settings">
         <aside className={`otis-settings__sidebar ${mobileNavOpen ? 'otis-settings__sidebar--open' : ''}`}>
@@ -529,6 +569,64 @@ export function SettingsPane({
                       <span className="text-sm text-muted-foreground">UTC (Auto-converted)</span>
                     </div>
 
+                    <hr className="otis-settings__card-divider" />
+
+                    <div className="otis-settings__card-row">
+                      <span className="text-sm font-medium text-foreground">Timezone</span>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          value={memberTimezone}
+                          onChange={(e) => setMemberTimezone(e.target.value)}
+                          placeholder={Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Bucharest'}
+                          aria-label="Member timezone"
+                          className="h-7 text-xs w-44"
+                          disabled={Boolean(busy)}
+                        />
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          type="button"
+                          disabled={Boolean(busy) || !memberTimezone.trim() || memberTimezone.trim() === savedMemberTimezone}
+                          onClick={() => void saveMemberTimezone(memberTimezone)}
+                        >
+                          {busy === 'timezone' ? 'Saving…' : 'Save'}
+                        </Button>
+                      </div>
+                    </div>
+
+                    {briefSummary && (
+                      <>
+                        <hr className="otis-settings__card-divider" />
+                        <p className="otis-detail__label text-xs">{briefSummary}</p>
+                      </>
+                    )}
+
+                  </div>
+
+                  {/* Memory & Follow-ups */}
+                  <div className="flex flex-col gap-1 pt-1">
+                    <h4 className="text-sm font-medium text-foreground">Memory &amp; follow-ups</h4>
+                  </div>
+                  <div className="otis-settings__card otis-settings__section">
+                    <div className="otis-settings__card-row">
+                      <div className="flex flex-col gap-1">
+                        <span className="text-sm font-medium text-foreground">Your follow-ups</span>
+                        <span className="otis-detail__label text-xs">View, pause, or cancel recurring and after-quote reminders.</span>
+                      </div>
+                      <Button variant="outline" size="sm" type="button" onClick={() => setFollowUpsOpen(true)}>
+                        Manage
+                      </Button>
+                    </div>
+                    <hr className="otis-settings__card-divider" />
+                    <div className="otis-settings__card-row">
+                      <div className="flex flex-col gap-1">
+                        <span className="text-sm font-medium text-foreground">Saved memory &amp; preferences</span>
+                        <span className="otis-detail__label text-xs">Inspect, edit, or forget what Otis remembers for this workspace.</span>
+                      </div>
+                      <Button variant="outline" size="sm" type="button" onClick={() => setMemoryOpen(true)}>
+                        Inspect
+                      </Button>
+                    </div>
                   </div>
 
                   {/* Card 2: Telegram connection */}
@@ -660,6 +758,47 @@ export function SettingsPane({
                           </Button>
                         </div>
                       ))}
+                      {isOwner && (
+                        <details className="mt-3 rounded-md border border-border px-3 py-2">
+                          <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                            Manage workspace API keys (BYOK)
+                          </summary>
+                          <div className="mt-3 space-y-3">
+                            <ProviderConnection
+                              workspaceId={workspaceId}
+                              provider="gemini"
+                              name="Gemini"
+                              onUpdated={() => {
+                                void loadProviderOverrides();
+                                void loadModels();
+                                onUpdated?.();
+                              }}
+                            />
+                            <hr className="otis-settings__card-divider" />
+                            <ProviderConnection
+                              workspaceId={workspaceId}
+                              provider="opencode_go"
+                              name="OpenCode Go"
+                              onUpdated={() => {
+                                void loadProviderOverrides();
+                                void loadModels();
+                                onUpdated?.();
+                              }}
+                            />
+                            <hr className="otis-settings__card-divider" />
+                            <ProviderConnection
+                              workspaceId={workspaceId}
+                              provider="groq"
+                              name="Groq"
+                              onUpdated={() => {
+                                void loadProviderOverrides();
+                                void loadModels();
+                                onUpdated?.();
+                              }}
+                            />
+                          </div>
+                        </details>
+                      )}
                     </div>
                   </div>
 
@@ -905,6 +1044,37 @@ export function SettingsPane({
         </div>
       </section>
     </Overlay>
+    {followUpsOpen && currentUserId && (
+      <FollowUps
+        workspaceId={workspaceId}
+        userId={currentUserId}
+        open={followUpsOpen}
+        onClose={() => setFollowUpsOpen(false)}
+      />
+    )}
+    {memoryOpen && (
+      <SavedMemorySheet
+        workspaceId={workspaceId}
+        open={memoryOpen}
+        onClose={() => setMemoryOpen(false)}
+        onOpenChat={(chatId, messageId) => {
+          setMemoryOpen(false);
+          onClose();
+          onOpenChat?.(chatId, messageId);
+        }}
+        onOpenClient={(entityId) => {
+          setMemoryOpen(false);
+          onClose();
+          onOpenClient?.(entityId);
+        }}
+        onInspectAction={(actionId) => {
+          setMemoryOpen(false);
+          onClose();
+          onInspectAction?.(actionId);
+        }}
+      />
+    )}
+    </>
   );
 }
 

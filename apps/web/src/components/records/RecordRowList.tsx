@@ -1,7 +1,9 @@
 import type { RecordColumn, RecordRow, DirtyCellState } from './types.js';
+import { formatCellDisplay } from './gridCore.js';
+import { isLocalDateOverdue } from '../../i18n/format.js';
 import { StatusPill } from '../StatusPill.js';
 import { Button } from '../ui/button.js';
-import { ChevronDownIcon, PlusIcon, AlertCircleIcon } from '../icons.js';
+import { ChevronDownIcon, PlusIcon, AlertCircleIcon, PhoneIcon, MessageIcon } from '../icons.js';
 
 export interface RecordRowListProps {
   columns: RecordColumn[];
@@ -11,6 +13,12 @@ export interface RecordRowListProps {
   onAddRow: () => void;
 }
 
+function cleanPhoneHref(raw: string): string | null {
+  const cleaned = raw.replace(/[^\d+]/g, '');
+  const digits = cleaned.replace(/^\+/, '');
+  return /^\d{7,15}$/.test(digits) ? digits : null;
+}
+
 export function RecordRowList({
   columns,
   rows,
@@ -18,27 +26,30 @@ export function RecordRowList({
   onSelectRow,
   onAddRow,
 }: RecordRowListProps) {
-  const primaryCol = columns[0] ?? { id: 'name', name: 'Name' };
-  const statusCol = columns.find(c => c.type === 'status');
-  const secondaryCols = columns.filter(c => c.id !== primaryCol.id && c.id !== statusCol?.id).slice(0, 3);
+  const primaryCol = columns[0] ?? { id: 'name', name: 'Name', type: 'text' as const };
+  const statusCol = columns.find((c) => c.type === 'status');
+  const phoneCol = columns.find((c) => c.type === 'phone' || c.id === 'phone');
+  const secondaryCols = columns.filter((c) => c.id !== primaryCol.id && c.id !== statusCol?.id).slice(0, 3);
 
-  const getEffectiveValue = (row: RecordRow, columnId: string): string => {
-    const dirtyKey = `${row.id}:${columnId}`;
+  const getEffectiveValue = (row: RecordRow, col: RecordColumn): string => {
+    const dirtyKey = `${row.id}:${col.id}`;
     if (dirtyCells[dirtyKey]) {
       return dirtyCells[dirtyKey].currentValue;
     }
-    return row.cells[columnId] ?? '';
+    return formatCellDisplay(col, row.cells[col.id] ?? '', row.record_cells?.[col.id]?.value);
   };
 
   const isRowDirty = (rowId: string): boolean => {
-    return Object.keys(dirtyCells).some(key => key.startsWith(`${rowId}:`));
+    return Object.keys(dirtyCells).some((key) => key.startsWith(`${rowId}:`));
   };
 
   if (rows.length === 0) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
         <p className="text-sm font-medium text-foreground">No records found</p>
-        <p className="mt-1 text-xs text-muted-foreground">No records in this collection. Click below or ask Otis in the sidebar.</p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          No records in this view. Add a row below or ask Otis in the sidebar.
+        </p>
         <Button variant="outline" size="sm" onClick={onAddRow} className="mt-4 gap-1 text-xs">
           <PlusIcon />
           <span>Add first row</span>
@@ -49,9 +60,11 @@ export function RecordRowList({
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto p-4 gap-3">
-      {rows.map(row => {
-        const title = getEffectiveValue(row, primaryCol.id) || 'Untitled';
-        const statusVal = statusCol ? getEffectiveValue(row, statusCol.id) : null;
+      {rows.map((row) => {
+        const title = getEffectiveValue(row, primaryCol) || 'Untitled';
+        const statusVal = statusCol ? getEffectiveValue(row, statusCol) : null;
+        const phoneVal = phoneCol ? getEffectiveValue(row, phoneCol) : '';
+        const phoneDigits = phoneVal ? cleanPhoneHref(phoneVal) : null;
         const dirty = isRowDirty(row.id);
 
         return (
@@ -60,7 +73,7 @@ export function RecordRowList({
             role="button"
             tabIndex={0}
             onClick={() => onSelectRow(row.id)}
-            onKeyDown={e => {
+            onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 onSelectRow(row.id);
@@ -80,6 +93,30 @@ export function RecordRowList({
                 )}
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                {phoneDigits && (
+                  <div className="flex items-center gap-1">
+                    <a
+                      href={`tel:+${phoneDigits}`}
+                      onClick={(e) => e.stopPropagation()}
+                      className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                      aria-label={`Call ${title}`}
+                      title={`Call ${phoneVal}`}
+                    >
+                      <PhoneIcon />
+                    </a>
+                    <a
+                      href={`https://wa.me/${phoneDigits}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+                      aria-label={`WhatsApp ${title}`}
+                      title={`Open WhatsApp with ${title}`}
+                    >
+                      <MessageIcon />
+                    </a>
+                  </div>
+                )}
                 {statusVal && <StatusPill status={statusVal} />}
                 <span className="rotate-270 text-subtle">
                   <ChevronDownIcon />
@@ -87,28 +124,23 @@ export function RecordRowList({
               </div>
             </div>
 
-            {/* Secondary fields snippet */}
             {secondaryCols.length > 0 && (
               <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground pt-1 border-t border-border">
-                {secondaryCols.map(col => {
-                  const val = getEffectiveValue(row, col.id);
+                {secondaryCols.map((col) => {
+                  const val = getEffectiveValue(row, col);
                   if (!val) return null;
-                  const isOverdue = Boolean(
-                    (col.id === 'due_date' || col.type === 'date') &&
-                    (() => {
-                      const today = new Date().toISOString().slice(0, 10);
-                      const rowStatus = String(row.cells['status'] || '').toLowerCase();
-                      return val < today && rowStatus !== 'done' && rowStatus !== 'completed' && rowStatus !== 'won';
-                    })()
-                  );
+                  const isOverdue =
+                    (col.id === 'due' || col.id === 'due_date' || col.type === 'date') &&
+                    isLocalDateOverdue(val, statusVal ?? row.cells['status']);
+                  const isNumeric = col.type === 'currency' || col.type === 'number';
                   return (
                     <div key={col.id} className="truncate">
                       <span className="text-subtle mr-1">{col.name}:</span>
                       {isOverdue ? (
-                        <span className="text-destructive font-medium">{val} (Overdue)</span>
+                        <span className="text-destructive font-medium tabular-nums">{val} (Overdue)</span>
                       ) : (
-                        <span className="text-foreground font-medium">
-                          {col.type === 'currency' && !isNaN(Number(val)) ? `€${Number(val).toLocaleString()}` : val}
+                        <span className={`text-foreground font-medium ${isNumeric || col.type === 'date' ? 'tabular-nums' : ''}`}>
+                          {val}
                         </span>
                       )}
                     </div>
@@ -119,13 +151,6 @@ export function RecordRowList({
           </div>
         );
       })}
-
-      <div className="pt-2">
-        <Button variant="outline" size="sm" onClick={onAddRow} className="w-full gap-1 text-xs">
-          <PlusIcon />
-          <span>Add row</span>
-        </Button>
-      </div>
     </div>
   );
 }

@@ -33,6 +33,9 @@ function sessionOf(): SessionContextValue {
 export interface ConversationSearch {
   workspace?: string;
   chat?: string;
+  share_text?: string;
+  share_title?: string;
+  share_url?: string;
 }
 
 /**
@@ -43,6 +46,9 @@ export function parseConversationSearch(raw: Record<string, unknown>): Conversat
   const search: ConversationSearch = {};
   if (typeof raw['workspace'] === 'string' && raw['workspace']) search.workspace = raw['workspace'];
   if (typeof raw['chat'] === 'string' && raw['chat']) search.chat = raw['chat'];
+  if (typeof raw['share_text'] === 'string' && raw['share_text']) search.share_text = raw['share_text'];
+  if (typeof raw['share_title'] === 'string' && raw['share_title']) search.share_title = raw['share_title'];
+  if (typeof raw['share_url'] === 'string' && raw['share_url']) search.share_url = raw['share_url'];
   return search;
 }
 
@@ -50,12 +56,14 @@ export function parseConversationSearch(raw: Record<string, unknown>): Conversat
 export interface RecordsSearch {
   workspace?: string;
   list?: string;
+  view?: string;
 }
 
 export function parseRecordsSearch(raw: Record<string, unknown>): RecordsSearch {
   const search: RecordsSearch = {};
   if (typeof raw['workspace'] === 'string' && raw['workspace']) search.workspace = raw['workspace'];
   if (typeof raw['list'] === 'string' && raw['list']) search.list = raw['list'];
+  if (typeof raw['view'] === 'string' && raw['view']) search.view = raw['view'];
   return search;
 }
 
@@ -70,11 +78,16 @@ function ConversationRouteView() {
   // Absent ?chat restores the last view; explicit chat=new stays a new chat.
   // Both render with chat=null until the authoritative chat exists.
   const chat: string | null = !search.chat || search.chat === 'new' ? null : search.chat;
+  const sharedParts = [search.share_title, search.share_text, search.share_url]
+    .map((part) => (part ?? '').trim())
+    .filter(Boolean);
+  const initialSharedText = sharedParts.length > 0 ? sharedParts.join('\n') : undefined;
   return (
     <ConversationScreen
       workspaceId={workspaceId}
       chat={chat}
       chatParamPresent={search.chat !== undefined}
+      initialSharedText={initialSharedText}
       workspaces={session.workspaces}
       userId={session.userId}
       members={session.members}
@@ -100,6 +113,7 @@ function RecordsRouteView() {
     <RecordsScreen
       workspaceId={workspaceId}
       listId={search.list ?? null}
+      viewId={search.view ?? null}
       workspaces={session.workspaces}
       userId={session.userId}
       members={session.members}
@@ -108,8 +122,12 @@ function RecordsRouteView() {
       onNavigate={(workspace, nextChat, replace) =>
         navigate({ to: '/', search: { workspace, chat: nextChat ?? 'new' }, replace: replace ?? false })
       }
-      onNavigateToList={(workspace, listId, replace) =>
-        navigate({ to: '/records', search: { workspace, list: listId }, replace: replace ?? false })
+      onNavigateToList={(workspace, listId, replace, viewId) =>
+        navigate({
+          to: '/records',
+          search: { workspace, list: listId, ...(viewId ? { view: viewId } : {}) },
+          replace: replace ?? false,
+        })
       }
     />
   );

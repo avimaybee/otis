@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Toaster, toast } from 'sonner';
 import Markdown from 'react-markdown';
-import type { ClarificationSummary, CommandDescriptor, ModelOption, VoiceMediaSummary } from '@otis/contracts';
+import type { ClarificationSummary, CommandDescriptor, ModelOption, TodayBriefItemDTO, VoiceMediaSummary } from '@otis/contracts';
 import { api, ApiError } from './api/client.js';
 import { createWorkerImageTransport, uploadImageFile } from './api/images.js';
 import { debugLog } from './api/log.js';
@@ -26,8 +26,14 @@ import { CloseIcon, ComposeIcon, MenuIcon, SearchIcon } from './components/icons
 import { UnifiedSearchDialog } from './components/UnifiedSearchDialog.js';
 import { EntityFilePane } from './components/EntityFile.js';
 import { Overlay } from './components/Overlay.js';
+import { WorkspaceShellDialogs } from './components/WorkspaceShellDialogs.js';
+import { TodayBriefDrawer } from './components/TodayBriefDrawer.js';
+import { SavedMemorySheet } from './components/SavedMemorySheet.js';
+import { FollowUps } from './components/FollowUps.js';
+import { WorkspaceHistorySearch } from './components/WorkspaceHistorySearch.js';
+import { WorkspaceSource } from './components/WorkspaceSource.js';
+import { DocumentPreviewDialog } from './components/DocumentPreviewDialog.js';
 import { Button } from './components/ui/button.js';
-import { Input } from './components/ui/input.js';
 import {
   awaitOutboxSettlement,
   claimDelivery,
@@ -107,6 +113,8 @@ export interface ConversationScreenProps {
   headerBanner?: React.ReactNode;
   /** An explicit helper prepares a visible, editable draft; it never sends it. */
   suggestedDraft?: string | null;
+  /** Optional text prefilled from mobile/web share-target query params. */
+  initialSharedText?: string;
   /**
    * Records-page target provider, called once per send to freeze the current
    * draft target, selection, and delta into the accepted input. Only turns
@@ -170,23 +178,56 @@ function runKnownQuestion(
   return undefined;
 }
 
-export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPresent, workspaces, userId, members, onSignOut, onNavigate, onNavigateToRecords, onRefreshSession, embedded, onClose, headerBanner, suggestedDraft, recordsContextProvider, onRecordsPatch }: ConversationScreenProps) {
+export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPresent, workspaces, userId, members, onSignOut, onNavigate, onNavigateToRecords, onRefreshSession, embedded, onClose, headerBanner, suggestedDraft, initialSharedText, recordsContextProvider, onRecordsPatch }: ConversationScreenProps) {
   const activeChatId = routeChat;
   const [drawerOpen, setDrawerOpen] = useState(false); const [settingsOpen, setSettingsOpen] = useState(false); const [detailActionId, setDetailActionId] = useState<string | null>(null);
   const [streamStatus, setStreamStatus] = useState<StreamStatus>('idle'); const [error, setError] = useState<string | null>(null); const [accessLost, setAccessLost] = useState(false);
   const [isUnifiedSearchOpen, setIsUnifiedSearchOpen] = useState(false);
   const [clientDossierEntityId, setClientDossierEntityId] = useState<string | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [todayBrief, setTodayBrief] = useState<{ items: TodayBriefItemDTO[]; fallbackText?: string | null } | null>(null);
+  const [followUpsOpen, setFollowUpsOpen] = useState(false);
+  const [savedMemoryOpen, setSavedMemoryOpen] = useState(false);
+  const [historySearchOpen, setHistorySearchOpen] = useState(false);
+  const [workspaceSourceId, setWorkspaceSourceId] = useState<string | null>(null);
+  const [previewDocId, setPreviewDocId] = useState<string | null>(null);
+  const consumedShareRef = useRef<string | null>(null);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setIsUnifiedSearchOpen(true);
+        return;
+      }
+      if (embedded) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target && (
+          target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable
+        ),
+      );
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        onNavigate(workspaceId, null, false);
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'i' && onNavigateToRecords) {
+        e.preventDefault();
+        onNavigateToRecords(workspaceId);
+        return;
+      }
+      if (!isEditable && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen(prev => !prev);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [embedded, onNavigate, onNavigateToRecords, workspaceId]);
   // Live transient preview text by run/round. Memory-only: never persisted,
   // never in the snapshot; durable chunks and answers replace it on arrival.
   const [transients, setTransients] = useState<TransientPreview>({});
@@ -211,6 +252,11 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
     () => readQuestionState('dismissed', userId, workspaceId, activeChatId),
   );
   const [draftValue, setDraftValue] = useState<string | null>(null);
+  useEffect(() => {
+    if (!initialSharedText || consumedShareRef.current === initialSharedText) return;
+    consumedShareRef.current = initialSharedText;
+    setDraftValue(initialSharedText);
+  }, [initialSharedText]);
   const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
   const [suggestionUsed, setSuggestionUsed] = useState<string | null>(null);
   const [controlPending, setControlPending] = useState(false);
@@ -1164,7 +1210,11 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
         previous ? applyDetail(previous, detail) : previous);
       setModelRevision(value => value + 1);
       controlOperation.current = null;
-      if (!/^\/(model|thinking|workspace)\s+\S/i.test(text) && applied.reply) setControlResult(applied.reply);
+      if (applied.brief_items) {
+        setTodayBrief({ items: applied.brief_items, fallbackText: applied.reply ?? null });
+      } else if (!/^\/(model|thinking|workspace)\s+\S/i.test(text) && applied.reply) {
+        setControlResult(applied.reply);
+      }
       return true;
     } catch (err) {
       if (generation === epoch.current) toast.error(err instanceof ApiError && err.status === 422 ? err.message : 'Could not apply the command. Try again.');
@@ -1296,6 +1346,73 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
     navigate(newId, null);
   }, [onRefreshSession, navigate]);
 
+  const handleMarkDraftSent = useCallback(async (draftId: string) => {
+    try {
+      const result = await api.markDraftSent(workspaceId, draftId, crypto.randomUUID());
+      const actionId = result.action_id;
+      toast(result.summary ?? 'Draft marked as sent', actionId
+        ? {
+            action: {
+              label: 'Undo',
+              onClick: () => setDetailActionId(actionId),
+            },
+          }
+        : undefined);
+      if (activeChatId) void resyncChat(activeChatId);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not mark draft as sent.');
+    }
+  }, [workspaceId, activeChatId, resyncChat]);
+
+  const handleQuoteMessage = useCallback((text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const excerpt = trimmed.length > 260 ? `${trimmed.slice(0, 260)}…` : trimmed;
+    const quoted = excerpt
+      .split('\n')
+      .map((line) => `> ${line}`)
+      .join('\n');
+    setDraftValue(null);
+    queueMicrotask(() => setDraftValue(`${quoted}\n\n`));
+  }, []);
+
+  const handleRecallLastMessage = useCallback((): string | null => {
+    for (let i = derived.messages.length - 1; i >= 0; i--) {
+      const candidate = derived.messages[i]!;
+      if (
+        candidate.author_kind === 'member' &&
+        candidate.author_user_id === userId &&
+        !candidate.media_id &&
+        candidate.content_text.trim()
+      ) {
+        return candidate.content_text;
+      }
+    }
+    return null;
+  }, [derived.messages, userId]);
+
+  const handleOpenDocumentRef = useCallback((mediaId: string) => {
+    if (mediaId.startsWith('doc_')) {
+      setPreviewDocId(mediaId);
+      return;
+    }
+    const url = `/api/workspaces/${encodeURIComponent(workspaceId)}/media/${encodeURIComponent(mediaId)}`;
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }, [workspaceId]);
+
+  const handleFollowUpFromReadOnly = useCallback(() => {
+    const detail = snapshot?.detail;
+    const author =
+      detail?.chat.author_display_name ??
+      (detail?.chat.author_user_id ? members[detail.chat.author_user_id] : null) ??
+      'a teammate';
+    const title = detail?.chat.title || 'recent conversation';
+    navigate(workspaceId, null);
+    queueMicrotask(() => {
+      setDraftValue(`Following up on ${author}’s thread "${title}": `);
+    });
+  }, [snapshot?.detail, members, navigate, workspaceId]);
+
   const navProps = {
     userId,
     workspaceId,
@@ -1370,9 +1487,48 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
       <div className="otis-access"><h2 className="text-xl font-medium">Could not load conversation</h2><p className="text-sm text-muted-foreground">{error ?? 'A network or server error occurred.'}</p><div className="flex gap-2"><Button variant="outline" type="button" onClick={() => { setError(null); void snapshotQuery.refetch(); void resyncChat(activeChatId!); }}>Try again</Button><Button variant="ghost" type="button" onClick={() => navigate(workspaceId, null)}>Start new conversation</Button></div></div>
     ) : <div className="otis-chat">
       {streamStatus === 'resyncing' && <p className="otis-connection text-xs" role="status">Reconnecting to activity… Your conversation is retained.</p>}
-      <Transcript key={`${workspaceId}:${activeChatId ?? 'new'}`} messages={derived.messages} members={members} currentUserId={userId} runs={snapshot?.runs ?? {}} activities={snapshot?.activities ?? []} steps={[]} transients={transients} delivery={derived.delivery} workspaceId={workspaceId} chatId={activeChatId} highlightMessageId={highlightMessageId} onHighlightCleared={() => setHighlightMessageId(null)} onRetryMessage={(clientId) => void retryMessage(clientId)} onRetryRun={readOnly ? undefined : (runId) => void retryRun(runId)} onRetryQuestions={activeChatId && snapshot?.questionsFailed ? () => refreshQuestions(activeChatId) : undefined} questionsFailed={snapshot?.questionsFailed ?? false} onDiscardMessage={discardMessage} onInspectSource={setSourceId} onInspectAction={setDetailActionId} onReply={readOnly ? undefined : (id) => openQuestionPanel(id, true)} onEditMessage={readOnly ? undefined : setDraftValue} onPrefillStarter={readOnly ? undefined : (prompt) => { setDraftValue(null); queueMicrotask(() => setDraftValue(prompt)); }} loading={loading} hasOlder={Boolean(fullSnapshot?.older)} loadingOlder={loadingOlder} olderError={olderError} followSignal={followSignal} positionKey={`${userId}:${workspaceId}:${activeChatId ?? 'new'}`} onLoadOlder={() => void loadOlder()}/>
+      <Transcript
+        key={`${workspaceId}:${activeChatId ?? 'new'}`}
+        messages={derived.messages}
+        members={members}
+        currentUserId={userId}
+        runs={snapshot?.runs ?? {}}
+        activities={snapshot?.activities ?? []}
+        steps={[]}
+        transients={transients}
+        delivery={derived.delivery}
+        workspaceId={workspaceId}
+        chatId={activeChatId}
+        highlightMessageId={highlightMessageId}
+        onHighlightCleared={() => setHighlightMessageId(null)}
+        onRetryMessage={(clientId) => void retryMessage(clientId)}
+        onRetryRun={readOnly ? undefined : (runId) => void retryRun(runId)}
+        onRetryQuestions={activeChatId && snapshot?.questionsFailed ? () => refreshQuestions(activeChatId) : undefined}
+        questionsFailed={snapshot?.questionsFailed ?? false}
+        onDiscardMessage={discardMessage}
+        onInspectSource={setSourceId}
+        onInspectAction={setDetailActionId}
+        onReply={readOnly ? undefined : (id) => openQuestionPanel(id, true)}
+        onEditMessage={readOnly ? undefined : setDraftValue}
+        onQuoteMessage={readOnly ? undefined : handleQuoteMessage}
+        onOpenClient={(entityId) => setClientDossierEntityId(entityId)}
+        onOpenMessage={(messageId) => setWorkspaceSourceId(messageId)}
+        onOpenDocument={handleOpenDocumentRef}
+        onMarkDraftSent={readOnly ? undefined : handleMarkDraftSent}
+        onPrefillStarter={readOnly ? undefined : (prompt) => { setDraftValue(null); queueMicrotask(() => setDraftValue(prompt)); }}
+        isBrandNewWorkspace={!embedded && !navLoading && ownChats.length === 0 && teamChats.length === 0 && !activeChatId}
+        onOpenRecords={onNavigateToRecords ? () => onNavigateToRecords(workspaceId) : undefined}
+        onOpenSettings={() => setSettingsOpen(true)}
+        loading={loading}
+        hasOlder={Boolean(fullSnapshot?.older)}
+        loadingOlder={loadingOlder}
+        olderError={olderError}
+        followSignal={followSignal}
+        positionKey={`${userId}:${workspaceId}:${activeChatId ?? 'new'}`}
+        onLoadOlder={() => void loadOlder()}
+      />
       {error && <div className="otis-chat-error text-sm" role="alert"><p>{error}</p>{activeChatId && !loading && <Button variant="ghost" size="sm" type="button" onClick={() => { setError(null); void resyncChat(activeChatId); }}>Reload conversation</Button>}</div>}
-      {readOnly ? <div className="otis-readonly text-sm"><p>This is {currentDetail!.chat.author_display_name ?? members[currentDetail!.chat.author_user_id] ?? 'a teammate'}’s conversation.</p><Button variant="ghost" size="sm" type="button" onClick={() => navigate(workspaceId, ownChats[0]?.id ?? null)}>Continue in your own chat</Button></div> : <div ref={composerRef} className="otis-composer-slot"><div className="flex flex-col gap-2">{panelQuestion && activeChatId && <div className="mx-auto w-full max-w-[760px] px-4"><QuestionPanel key={panelQuestion.id} question={panelQuestion} draftKey={`otis:draft:${userId}:${workspaceId}:${activeChatId}:${panelQuestion.id}`} focusSignal={panelFocusId === panelQuestion.id ? panelFocusSignal : 0} onSubmit={(questionId, text) => answerQuestion(questionId, text)} onSkip={dismissQuestion} onClose={dismissQuestion}/></div>}<Composer key={`${workspaceId}:${userId}:${activeChatId ?? 'new'}`} draftKey={`otis:draft:${userId}:${workspaceId}:${activeChatId ?? 'new'}`} draftValue={draftValue} disabled={Boolean(activeChatId && !snapshot)} disabledReason={error ? 'Conversation unavailable' : 'Opening conversation…'} running={Boolean(running)} commands={commands} models={models} workspaces={workspaces} controlPending={controlPending} modelReady={models.some(model => model.is_current && model.available)} modelsLoading={modelsQuery.isLoading} modelsError={modelsQuery.isError ? (modelsQuery.error instanceof Error ? modelsQuery.error.message : 'Could not load models.') : undefined} onRetryModels={() => void modelsQuery.refetch()} voice={{ available: voiceAvailable, adapter: voiceAdapter, scope: { userId, workspaceId, chatId: activeChatId }, onSent: voiceSend }} images={{ available: !readOnly && !accessLost, workspaceId, chatId: activeChatId, onEnsureChat: ensureChatForImages, upload: request => uploadImageFile(imageTransport, request) }} documents={{ available: !readOnly && !accessLost, workspaceId, userId, chatId: activeChatId, onEnsureChat: ensureChatForImages, upload: async req => { const res = await api.uploadDocument(req.workspaceId, req.file, req.uploadId, req.userId); return { mediaId: res.media_id, filename: res.filename }; } }} onCommand={applyCommand} onStop={running ? async () => { await api.stopRun(workspaceId, running.run.id); if (activeChatId) refreshRun(workspaceId, activeChatId, running.run.id); } : undefined} onSend={(text, imageMediaIds, extra) => send(text, imageMediaIds, extra?.documentMediaIds, extra?.isPastedText)}/></div></div>}
+      {readOnly ? <div className="otis-readonly text-sm"><p>This is {currentDetail!.chat.author_display_name ?? members[currentDetail!.chat.author_user_id] ?? 'a teammate'}’s conversation.</p><div className="flex flex-wrap items-center gap-2"><Button variant="ghost" size="sm" type="button" onClick={() => navigate(workspaceId, ownChats[0]?.id ?? null)}>Continue in your own chat</Button><Button variant="outline" size="sm" type="button" onClick={handleFollowUpFromReadOnly}>Follow up in my chat</Button></div></div> : <div ref={composerRef} className="otis-composer-slot"><div className="flex flex-col gap-2">{panelQuestion && activeChatId && <div className="mx-auto w-full max-w-[760px] px-4"><QuestionPanel key={panelQuestion.id} question={panelQuestion} draftKey={`otis:draft:${userId}:${workspaceId}:${activeChatId}:${panelQuestion.id}`} focusSignal={panelFocusId === panelQuestion.id ? panelFocusSignal : 0} onSubmit={(questionId, text) => answerQuestion(questionId, text)} onSkip={dismissQuestion} onClose={dismissQuestion}/></div>}<Composer key={`${workspaceId}:${userId}:${activeChatId ?? 'new'}`} draftKey={`otis:draft:${userId}:${workspaceId}:${activeChatId ?? 'new'}`} draftValue={draftValue} disabled={Boolean(activeChatId && !snapshot)} disabledReason={error ? 'Conversation unavailable' : 'Opening conversation…'} running={Boolean(running)} commands={commands} models={models} workspaces={workspaces} controlPending={controlPending} modelReady={models.some(model => model.is_current && model.available)} modelsLoading={modelsQuery.isLoading} modelsError={modelsQuery.isError ? (modelsQuery.error instanceof Error ? modelsQuery.error.message : 'Could not load models.') : undefined} onRetryModels={() => void modelsQuery.refetch()} onRecallLastMessage={handleRecallLastMessage} voice={{ available: voiceAvailable, adapter: voiceAdapter, scope: { userId, workspaceId, chatId: activeChatId }, onSent: voiceSend }} images={{ available: !readOnly && !accessLost, workspaceId, chatId: activeChatId, onEnsureChat: ensureChatForImages, upload: request => uploadImageFile(imageTransport, request) }} documents={{ available: !readOnly && !accessLost, workspaceId, userId, chatId: activeChatId, onEnsureChat: ensureChatForImages, upload: async req => { const res = await api.uploadDocument(req.workspaceId, req.file, req.uploadId, req.userId); return { mediaId: res.media_id, filename: res.filename }; } }} onCommand={applyCommand} onStop={running ? async () => { await api.stopRun(workspaceId, running.run.id); if (activeChatId) refreshRun(workspaceId, activeChatId, running.run.id); } : undefined} onSend={(text, imageMediaIds, extra) => send(text, imageMediaIds, extra?.documentMediaIds, extra?.isPastedText)}/></div></div>}
     </div>}</main>
     {controlResult && (
       <Overlay label="Command result" className="otis-overlay--dialog otis-overlay--wide" onClose={() => setControlResult(null)}>
@@ -1393,84 +1549,112 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
       </Overlay>
     )}
     {sourceId && <SourcePane workspaceId={workspaceId} memoryId={sourceId} onClose={() => setSourceId(null)} onAccessLost={loseAccess} onOpenChat={(id, messageId) => navigate(workspaceId, id, false, messageId ?? null)}/>} {detailActionId && <DetailPane onAccessLost={loseAccess} workspaceId={workspaceId} chatId={readOnly ? '' : activeChatId ?? ''} actionId={detailActionId} onClose={() => setDetailActionId(null)} onUndone={() => { if (activeChatId) void resyncChat(activeChatId); }}/>} {settingsOpen && <SettingsPane onAccessLost={loseAccess} workspaceId={workspaceId} workspaceName={workspaceName} members={members} models={models} currentUserId={userId} currentUserRole={workspaces.find(w => w.id === workspaceId)?.role as ('owner' | 'member') | undefined ?? 'member'} onUpdated={() => setModelRevision(value => value + 1)} onClose={() => setSettingsOpen(false)} onSignOut={onSignOut} onWorkspaceRenamed={handleWorkspaceRenamed} onWorkspaceDeleted={handleWorkspaceDeleted} onWorkspaceCreated={handleWorkspaceCreated}/>}
-    {renameTarget && (
-      <Overlay label="Rename conversation" className="otis-overlay--dialog" onClose={() => setRenameTarget(null)}>
-        <div className="otis-dialog-card">
-          <header className="otis-dialog-card__header">
-            <h2 className="text-base font-medium">Rename conversation</h2>
-            <Button variant="ghost" size="icon" type="button" className="otis-iconbutton" aria-label="Close" onClick={() => setRenameTarget(null)}>
-              <CloseIcon />
-            </Button>
-          </header>
-          <form className="otis-dialog-card__body" onSubmit={e => { e.preventDefault(); void handleConfirmRename(); }}>
-            <div>
-              <label htmlFor="rename-chat-input" className="text-sm font-medium">Conversation title</label>
-              <Input
-                id="rename-chat-input"
-                value={renameTitle}
-                onChange={e => setRenameTitle(e.target.value)}
-                className="mt-1"
-              />
-            </div>
-            <footer className="otis-dialog-card__footer">
-              <Button variant="ghost" size="sm" type="button" onClick={() => setRenameTarget(null)}>Cancel</Button>
-              <Button size="sm" type="submit" disabled={renamingChat || !renameTitle.trim()}>{renamingChat ? 'Saving…' : 'Save'}</Button>
-            </footer>
-          </form>
-        </div>
-      </Overlay>
+    <WorkspaceShellDialogs
+      renameTarget={renameTarget}
+      renameTitle={renameTitle}
+      renamingChat={renamingChat}
+      onRenameTitleChange={setRenameTitle}
+      onCloseRename={() => setRenameTarget(null)}
+      onConfirmRename={() => void handleConfirmRename()}
+      deleteTarget={deleteTarget}
+      deletingChat={deletingChat}
+      onCloseDelete={() => setDeleteTarget(null)}
+      onConfirmDelete={() => void handleConfirmDelete()}
+      createWorkspaceOpen={createWorkspaceOpen}
+      newWorkspaceName={newWorkspaceName}
+      creatingWs={creatingWs}
+      onNewWorkspaceNameChange={setNewWorkspaceName}
+      onCloseCreateWorkspace={() => setCreateWorkspaceOpen(false)}
+      onConfirmCreateWorkspace={() => void handleConfirmCreateWorkspace()}
+      shortcutsOpen={shortcutsOpen}
+      onCloseShortcuts={() => setShortcutsOpen(false)}
+    />
+    {todayBrief && (
+      <TodayBriefDrawer
+        workspaceId={workspaceId}
+        items={todayBrief.items}
+        fallbackText={todayBrief.fallbackText}
+        onClose={() => setTodayBrief(null)}
+        onOpenClient={(entityId) => {
+          setTodayBrief(null);
+          setClientDossierEntityId(entityId);
+        }}
+        onDraftFollowUp={(prompt) => {
+          setTodayBrief(null);
+          setDraftValue(null);
+          queueMicrotask(() => setDraftValue(prompt));
+        }}
+        onInspectAction={(actionId) => setDetailActionId(actionId)}
+      />
     )}
-    {deleteTarget && (
-      <Overlay label="Delete conversation" className="otis-overlay--dialog" onClose={() => setDeleteTarget(null)}>
-        <div className="otis-dialog-card">
-          <header className="otis-dialog-card__header">
-            <h2 className="text-base font-medium">Delete conversation</h2>
-            <Button variant="ghost" size="icon" type="button" className="otis-iconbutton" aria-label="Close" onClick={() => setDeleteTarget(null)}>
-              <CloseIcon />
-            </Button>
-          </header>
-          <div className="otis-dialog-card__body">
-            <p className="text-sm text-muted-foreground">Are you sure you want to delete &ldquo;{deleteTarget.title || 'Untitled conversation'}&rdquo;? This conversation cannot be restored.</p>
-            <footer className="otis-dialog-card__footer">
-              <Button variant="ghost" size="sm" type="button" onClick={() => setDeleteTarget(null)}>Cancel</Button>
-              <Button variant="destructive" size="sm" type="button" disabled={deletingChat} onClick={() => void handleConfirmDelete()}>{deletingChat ? 'Deleting…' : 'Delete'}</Button>
-            </footer>
-          </div>
-        </div>
-      </Overlay>
+    {followUpsOpen && (
+      <FollowUps
+        workspaceId={workspaceId}
+        userId={userId}
+        open={followUpsOpen}
+        onClose={() => setFollowUpsOpen(false)}
+      />
     )}
-    {createWorkspaceOpen && (
-      <Overlay label="Create workspace" className="otis-overlay--dialog" onClose={() => setCreateWorkspaceOpen(false)}>
-        <div className="otis-dialog-card">
-          <header className="otis-dialog-card__header">
-            <h2 className="text-base font-medium">Create workspace</h2>
-            <Button variant="ghost" size="icon" type="button" className="otis-iconbutton" aria-label="Close" onClick={() => setCreateWorkspaceOpen(false)}>
-              <CloseIcon />
-            </Button>
-          </header>
-          <form className="otis-dialog-card__body" onSubmit={e => { e.preventDefault(); void handleConfirmCreateWorkspace(); }}>
-            <div>
-              <label htmlFor="new-ws-input" className="text-sm font-medium">Workspace name</label>
-              <Input
-                id="new-ws-input"
-                value={newWorkspaceName}
-                onChange={e => setNewWorkspaceName(e.target.value)}
-                placeholder="e.g. Acme Studio"
-                className="mt-1"
-              />
-            </div>
-            <footer className="otis-dialog-card__footer">
-              <Button variant="ghost" size="sm" type="button" onClick={() => setCreateWorkspaceOpen(false)}>Cancel</Button>
-              <Button size="sm" type="submit" disabled={creatingWs || !newWorkspaceName.trim()}>{creatingWs ? 'Creating…' : 'Create'}</Button>
-            </footer>
-          </form>
-        </div>
-      </Overlay>
+    {savedMemoryOpen && (
+      <SavedMemorySheet
+        workspaceId={workspaceId}
+        open={savedMemoryOpen}
+        onClose={() => setSavedMemoryOpen(false)}
+        onOpenChat={(chatId, messageId) => {
+          setSavedMemoryOpen(false);
+          navigate(workspaceId, chatId, false, messageId ?? null);
+        }}
+        onOpenClient={(entityId) => {
+          setSavedMemoryOpen(false);
+          setClientDossierEntityId(entityId);
+        }}
+        onInspectAction={(actionId) => {
+          setSavedMemoryOpen(false);
+          setDetailActionId(actionId);
+        }}
+      />
+    )}
+    {historySearchOpen && (
+      <WorkspaceHistorySearch
+        workspaceId={workspaceId}
+        open={historySearchOpen}
+        onClose={() => setHistorySearchOpen(false)}
+        onOpenChat={(id) => {
+          setHistorySearchOpen(false);
+          navigate(workspaceId, id);
+        }}
+        members={members}
+      />
+    )}
+    <WorkspaceSource
+      workspaceId={workspaceId}
+      sourceId={workspaceSourceId}
+      onClose={() => setWorkspaceSourceId(null)}
+      onOpenChat={(id) => {
+        setWorkspaceSourceId(null);
+        navigate(workspaceId, id);
+      }}
+    />
+    {previewDocId && (
+      <DocumentPreviewDialog
+        workspaceId={workspaceId}
+        documentId={previewDocId}
+        isOpen={Boolean(previewDocId)}
+        onClose={() => setPreviewDocId(null)}
+      />
     )}
     <UnifiedSearchDialog
       open={isUnifiedSearchOpen}
       onClose={() => setIsUnifiedSearchOpen(false)}
       workspaceId={workspaceId}
+      onNewChat={() => navigate(workspaceId, null)}
+      onOpenRecords={onNavigateToRecords ? () => onNavigateToRecords(workspaceId) : undefined}
+      onRunToday={() => { void applyCommand('/today'); }}
+      onOpenFollowUps={() => setFollowUpsOpen(true)}
+      onOpenSavedMemory={() => setSavedMemoryOpen(true)}
+      onOpenHistorySearch={() => setHistorySearchOpen(true)}
+      onOpenSettings={() => setSettingsOpen(true)}
+      onOpenShortcuts={() => setShortcutsOpen(true)}
       onSelectResult={(item) => {
         setIsUnifiedSearchOpen(false);
         if (item.category === 'chat') {

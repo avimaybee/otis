@@ -6,12 +6,16 @@ import type {
   EntityFile,
   EntityFileSection,
   EntityFileSectionResponse,
+  FileFact,
   FilePage,
   FileTask,
 } from '@otis/contracts';
 import { api, ApiError } from '../api/client.js';
 import { parseQuoteAmount, quoteMajorUnits } from '@otis/contracts';
+import { formatRelativeDateTime, formatStructuredValue } from '../i18n/format.js';
 import { describeFollowUp } from './FollowUps.js';
+import { StatusPill } from './StatusPill.js';
+import { MailIcon, MessageIcon, PhoneIcon, SparklesIcon } from './icons.js';
 import { Button } from './ui/button.js';
 import { Input } from './ui/input.js';
 import { Textarea } from './ui/textarea.js';
@@ -58,12 +62,7 @@ const sections: Array<EntityFileSection | 'overview'> = [
   'memory',
   'history',
 ];
-const display = (value: unknown) =>
-  value === null || value === undefined
-    ? 'Unknown'
-    : typeof value === 'object'
-      ? JSON.stringify(value)
-      : String(value);
+const display = (value: unknown) => formatStructuredValue(value);
 const entryText = (entry: CurrentInteraction) =>
   display(
     entry.payload.text ??
@@ -72,8 +71,7 @@ const entryText = (entry: CurrentInteraction) =>
       entry.payload.notes ??
       entry.kind,
   );
-const timestamp = (value: string) =>
-  Number.isNaN(Date.parse(value)) ? value : new Date(value).toLocaleString();
+const timestamp = (value: string) => formatRelativeDateTime(value);
 function historyText(row: Record<string, unknown>): string {
   const payload = row.payload as Record<string, unknown> | undefined;
   if (!payload) return String(row.kind).replaceAll('_', ' ');
@@ -97,7 +95,8 @@ function historyText(row: Record<string, unknown>): string {
 type Editor =
   | { kind: 'entry'; entry: CurrentInteraction }
   | { kind: 'contact'; contact?: EntityContact }
-  | { kind: 'transcript'; file: Record<string, unknown> };
+  | { kind: 'transcript'; file: Record<string, unknown> }
+  | { kind: 'dispute'; fact: FileFact };
 
 /** Optional inspection only. Its explicit entry Save never touches Records drafts. */
 export function EntityFilePane({
@@ -157,6 +156,7 @@ export function EntityFilePane({
     [toFilter, setToFilter] = useState(''),
     [orderFilter, setOrderFilter] = useState('occurred');
   const [latestEntry, setLatestEntry] = useState<CurrentInteraction | null>(null);
+  const [possibleDuplicates, setPossibleDuplicates] = useState<Array<{ otherName: string; reason: string }>>([]);
   const retry = useRef<{ signature: string; id: string } | null>(null),
     alive = useRef(true),
     reads = useRef<AbortController | null>(null),
@@ -179,6 +179,23 @@ export function EntityFilePane({
     setOrderFilter('occurred');
     setGallery(null);
   }, [entityId, workspaceId, file?.as_of_business_revision]);
+  useEffect(() => {
+    if (typeof api.duplicates !== 'function') return;
+    const controller = new AbortController();
+    api.duplicates(workspaceId, controller.signal, entityId)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const matches = (res.candidates ?? []).slice(0, 2).map((c) => ({
+          otherName: c.entity_a.id === entityId ? c.entity_b.name : c.entity_a.name,
+          reason: c.reason,
+        }));
+        setPossibleDuplicates(matches);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPossibleDuplicates([]);
+      });
+    return () => controller.abort();
+  }, [workspaceId, entityId]);
   const refresh = async () => {
     reads.current?.abort();
     setPages({});
@@ -247,7 +264,10 @@ export function EntityFilePane({
       setCurrency(String(entry.payload.currency ?? 'EUR'));
       setRole(String(entry.payload.role ?? 'offered'));
     } else if (next.kind === 'transcript') setText(String(next.file.transcript ?? ''));
-    else {
+    else if (next.kind === 'dispute') {
+      setText(next.fact.value === null || next.fact.value === undefined ? '' : display(next.fact.value));
+      setLabel('');
+    } else {
       setText(next.contact?.value ?? '');
       setMethod(next.contact?.method ?? 'phone');
       setLabel(next.contact?.label ?? '');
@@ -257,7 +277,24 @@ export function EntityFilePane({
   const saveEditor = async () => {
     if (!editor || staleEdit) return;
     let saved = false;
-    if (editor.kind === 'contact')
+    if (editor.kind === 'dispute') {
+      const resolvedValue = text.trim();
+      if (!resolvedValue) {
+        setError('Enter the confirmed value to resolve this dispute.');
+        return;
+      }
+      saved = await change(
+        'resolve_conflict',
+        {
+          entity_id: editor.fact.origin_entity_id || entityId,
+          field_name: editor.fact.field,
+          resolved_value: resolvedValue,
+          candidate_event_ids: editor.fact.candidate_event_ids,
+          ...(label.trim() ? { rationale: label.trim() } : {}),
+        },
+        'editor',
+      );
+    } else if (editor.kind === 'contact')
       saved = await change(
         'change_contact',
         {
@@ -391,10 +428,37 @@ export function EntityFilePane({
     );
   const page = section === 'overview' ? undefined : (pages[section] ?? (file[section as keyof EntityFile] as FilePage | undefined));
   const rows = page?.items as Record<string, unknown>[] | undefined;
+  const contactsList = (file.contacts.items ?? []) as Array<Record<string, unknown>>;
+  const primaryPhone =
+    contactsList.find((c) => (c.method === 'phone' || c.method === 'whatsapp') && c.is_primary) ??
+    contactsList.find((c) => c.method === 'phone' || c.method === 'whatsapp');
+  const primaryEmail =
+    contactsList.find((c) => c.method === 'email' && c.is_primary) ??
+    contactsList.find((c) => c.method === 'email');
+  const phoneRaw = primaryPhone ? String(primaryPhone.value ?? '') : '';
+  const phoneDigits = phoneRaw.replace(/[^\d+]/g, '').replace(/^\+/, '');
+  const validPhoneDigits = /^\d{7,15}$/.test(phoneDigits) ? phoneDigits : null;
+  const emailRaw = primaryEmail ? String(primaryEmail.value ?? '').trim() : '';
+  const disputedFacts = (file.facts.items ?? []).filter((f) => f.state === 'disputed');
+  const switchSection = (next: EntityFileSection | 'overview') => {
+    setSection(next);
+    setFileOptions({});
+    setAuthorFilter('all');
+    setFromFilter('');
+    setToFilter('');
+    setOrderFilter('occurred');
+    if (next !== 'overview') {
+      setPages((prior) => ({ ...prior, [next]: undefined }));
+    }
+    if (next === 'history') void load('history', false, {});
+  };
   return (
     <div className="min-w-0 space-y-4 text-base">
       <header className="space-y-2">
-        <h2 className="text-xl font-medium break-words">{file.entity.name}</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-xl font-medium break-words">{file.entity.name}</h2>
+          <StatusPill status={file.entity.status || 'new'} />
+        </div>
         <p className="text-sm text-muted-foreground">
           {file.entity.status} · {file.entity.assigned_name ?? 'Unassigned'}
           {file.last_contact ? ` · Last contact ${timestamp(file.last_contact)}` : ''}
@@ -405,7 +469,56 @@ export function EntityFilePane({
             preserved.
           </p>
         )}
+        {possibleDuplicates.length > 0 && (
+          <div className="rounded-md border border-border bg-muted px-3 py-2 text-xs text-muted-foreground">
+            Possible duplicate{possibleDuplicates.length > 1 ? 's' : ''}:{' '}
+            {possibleDuplicates.map((d) => `${d.otherName} (${d.reason})`).join(', ')}.
+          </div>
+        )}
         <div className="flex flex-wrap gap-2">
+          {validPhoneDigits && (
+            <>
+              <a
+                href={`tel:+${validPhoneDigits}`}
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-card px-3 text-xs text-foreground hover:bg-accent"
+              >
+                <PhoneIcon />
+                <span>Call</span>
+              </a>
+              <a
+                href={`https://wa.me/${validPhoneDigits}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-card px-3 text-xs text-foreground hover:bg-accent"
+              >
+                <MessageIcon />
+                <span>WhatsApp</span>
+              </a>
+            </>
+          )}
+          {emailRaw && (
+            <a
+              href={`mailto:${encodeURIComponent(emailRaw)}`}
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-card px-3 text-xs text-foreground hover:bg-accent"
+            >
+              <MailIcon />
+              <span>Email</span>
+            </a>
+          )}
+          {onAsk && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                onAsk(
+                  `Prepare me for a call with ${file.entity.name}: last contact, offered vs expected quotes, open promises, waiting on, preferences, and any disputes or unknowns. Client reference: ${file.entity.id}`,
+                )
+              }
+            >
+              <SparklesIcon size={14} />
+              <span>Prep brief</span>
+            </Button>
+          )}
           <Button
             variant="outline"
             size="sm"
@@ -429,25 +542,35 @@ export function EntityFilePane({
           )}
         </div>
       </header>
+      <div className="flex flex-wrap items-center gap-1 border-b border-border pb-2" role="tablist" aria-label="Quick client views">
+        {(
+          [
+            ['overview', 'Overview'],
+            ['timeline', `Timeline (${file.timeline.total})`],
+            ['attachments', `Files (${file.attachments.total})`],
+            ['reminders', `Follow-ups (${file.reminders.total})`],
+          ] as const
+        ).map(([target, label]) => (
+          <Button
+            key={target}
+            variant={section === target ? 'default' : 'ghost'}
+            size="xs"
+            type="button"
+            role="tab"
+            aria-selected={section === target}
+            disabled={Boolean(pending)}
+            onClick={() => switchSection(target)}
+          >
+            {label}
+          </Button>
+        ))}
+      </div>
       <ChoiceSelect
         disabled={Boolean(pending)}
         label="File section"
         value={section}
         options={sections.map((s) => ({ value: s, label: labels[s]! }))}
-        onChange={(value) => {
-          setSection(value as EntityFileSection | 'overview');
-          // Filters apply to this section only. A different section starts from
-          // its current unfiltered page instead of inheriting a hidden filter.
-          setFileOptions({});
-          setAuthorFilter('all');
-          setFromFilter('');
-          setToFilter('');
-          setOrderFilter('occurred');
-          if (value !== 'overview') {
-            setPages((prior) => ({ ...prior, [value]: undefined }));
-          }
-          if (value === 'history') void load('history', false, {});
-        }}
+        onChange={(value) => switchSection(value as EntityFileSection | 'overview')}
       />
       {['timeline', 'notes', 'quotes', 'history'].includes(section) && (
         <form
@@ -584,6 +707,60 @@ export function EntityFilePane({
       )}
       {section === 'overview' ? (
         <div className="space-y-4 pt-1">
+          {disputedFacts.length > 0 && (
+            <div
+              role="region"
+              aria-label="Active disputes"
+              className="p-3 rounded-lg border border-warning bg-card space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-medium text-foreground">
+                  Needs confirmation ({disputedFacts.length})
+                </h3>
+                <span className="text-xs text-warning">Conflicting updates</span>
+              </div>
+              <div className="space-y-2 text-sm">
+                {disputedFacts.map((fact) => (
+                  <div
+                    key={`${fact.origin_entity_id}:${fact.field}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted p-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="text-sm font-medium text-foreground">
+                        {fact.field.replaceAll('_', ' ')}
+                      </span>
+                      <span className="ml-2 text-xs text-muted-foreground">
+                        {fact.candidate_event_ids.length} conflicting entries
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={Boolean(pending)}
+                        onClick={() => openEditor({ kind: 'dispute', fact })}
+                      >
+                        Resolve
+                      </Button>
+                      {onAsk && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() =>
+                            onAsk(
+                              `Show me the conflicting entries for ${fact.field.replaceAll('_', ' ')} on ${file.entity.name} so I can pick the right one. Client reference: ${file.entity.id}`,
+                            )
+                          }
+                        >
+                          Compare in chat
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           {/* Core Facts */}
           <div className="p-3 rounded-lg border border-border bg-card space-y-2">
             <div className="flex items-center justify-between">
@@ -779,11 +956,25 @@ export function EntityFilePane({
                         <p className="text-sm text-muted-foreground">
                           {String(row.field).replaceAll('_', ' ')}
                         </p>
-                        <p>
-                          {row.state === 'disputed'
-                            ? 'Disputed — choose a value with Otis'
-                            : display(row.value)}
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p>
+                            {row.state === 'disputed'
+                              ? 'Disputed — confirm the right value'
+                              : display(row.value)}
+                          </p>
+                          {row.state === 'disputed' && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={Boolean(pending)}
+                              onClick={() =>
+                                openEditor({ kind: 'dispute', fact: row as unknown as FileFact })
+                              }
+                            >
+                              Resolve
+                            </Button>
+                          )}
+                        </div>
                       </>
                     ) : section === 'timeline' || section === 'notes' || section === 'quotes' ? (
                       <>
@@ -1255,10 +1446,14 @@ export function EntityFilePane({
                 ? 'Correct this entry'
                 : editor?.kind === 'transcript'
                   ? 'Correct the voice transcript'
-                  : 'Phone or email'}
+                  : editor?.kind === 'dispute'
+                    ? `Resolve ${editor.fact.field.replaceAll('_', ' ')}`
+                    : 'Phone or email'}
             </DialogTitle>
             <DialogDescription>
-              Save applies this change only. Other unsaved spreadsheet edits stay as they are.
+              {editor?.kind === 'dispute'
+                ? 'Confirm the authoritative value for this field. Conflicting history stays auditable and Undoable.'
+                : 'Save applies this change only. Other unsaved spreadsheet edits stay as they are.'}
             </DialogDescription>
           </DialogHeader>
           <form
@@ -1268,7 +1463,29 @@ export function EntityFilePane({
               void saveEditor();
             }}
           >
-            {editor?.kind === 'transcript' ? (
+            {editor?.kind === 'dispute' ? (
+              <>
+                <label className="block text-sm" htmlFor="dispute-resolved-value">
+                  Confirmed value
+                  <Input
+                    id="dispute-resolved-value"
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    placeholder="Enter the confirmed value"
+                    autoComplete="off"
+                  />
+                </label>
+                <label className="block text-sm" htmlFor="dispute-rationale">
+                  Reason (optional)
+                  <Input
+                    id="dispute-rationale"
+                    value={label}
+                    onChange={(e) => setLabel(e.target.value)}
+                    placeholder="e.g. Confirmed with client on call"
+                  />
+                </label>
+              </>
+            ) : editor?.kind === 'transcript' ? (
               <label className="block text-sm" htmlFor="transcript-text">
                 Transcript
                 <Textarea
