@@ -9,7 +9,7 @@
 import type { CommandResult, ProviderName } from '@otis/contracts';
 import { IMAGE_BOUNDS, DOCUMENT_BOUNDS } from '@otis/contracts';
 import type { TurnContext, TurnHandler, TurnOutcome } from '../actor/dispatch.js';
-import { completeStep, hashStepArguments, nextStepIndex, persistStep } from '../actor/steps.js';
+import { buildCompleteStepStatement, completeStep, hashStepArguments, persistStep } from '../actor/steps.js';
 import { resolveModelForChat, resolveProviderRawKey, runProviderTurn, type PlatformKeys } from '../providers/service.js';
 import { workerDebug, workerFailure } from '../observability.js';
 import { executeAgentTool } from './repository.js';
@@ -23,10 +23,10 @@ import {
 import { getTurnContext, type AssembledTurnContext } from './context.js';
 import { publishRetrievalHint, type RetrievalEnv } from '../retrieval/index.js';
 import { loadInferenceImageBytes, type ImageDetail } from '../media/renditions.js';
-import { publishAgentActivity } from './activity.js';
+import { broadcastCommittedActivity, buildPublishActivityStatements, publishAgentActivity, publishAgentActivityBatch } from './activity.js';
 import { liveChatBus } from '../chat/liveBus.js';
 import { StreamPublisher, createThinkingBudget, type SharedThinkingBudget } from './streamPublish.js';
-import { getWorkspaceRevision, resolveInteractionEntities } from '@otis/ledger';
+import { resolveInteractionEntities } from '@otis/ledger';
 import {
   AgentStreamError,
   checkBulkOperationPolicy,
@@ -41,6 +41,7 @@ import {
   PROMPT_VERSION,
   runAppliedBusinessMutation,
   SCHEMA_VERSION,
+  serializeToolResultForModel,
   type AssistantCall,
   type CollectedProviderRound,
   type DurableAgentProgress,
@@ -57,6 +58,67 @@ import {
 
 /** Cap on saved section IDs named in the truncation repair instruction. */
 const MAX_TRUNCATION_SAVED_SECTIONS = 20;
+
+/** Max consecutive read-only tool calls executed concurrently in one batch. */
+const MAX_PARALLEL_READ_TOOLS = 6;
+
+/** Side-effect-free tools safe to execute concurrently and deduplicate within an unchanged revision. */
+const PARALLEL_READ_ONLY_TOOLS = new Set([
+  'read_source',
+  'read_document',
+  'search_workspace_history',
+  'find_entities',
+  'query',
+  'view_image',
+  'search_memory',
+  'get_memory',
+  'read_chat_history',
+]);
+
+/** Plain-language Telegram draft status labels (never internal tool names). */
+function humanToolLabel(toolName: string): string {
+  switch (toolName) {
+    case 'find_entities':
+    case 'query':
+      return 'Looking up workspace records…';
+    case 'search_memory':
+    case 'get_memory':
+      return 'Checking saved memory…';
+    case 'search_workspace_history':
+    case 'read_source':
+    case 'read_chat_history':
+      return 'Checking past messages…';
+    case 'read_document':
+    case 'view_image':
+      return 'Reading attachment…';
+    case 'upsert_entity':
+    case 'rename_entity':
+    case 'set_fields':
+    case 'change_contact':
+    case 'log_event':
+    case 'revise_interaction':
+    case 'edit_records':
+      return 'Saving update…';
+    case 'create_task':
+    case 'update_task':
+    case 'create_reminder':
+    case 'update_reminder':
+    case 'cancel_reminder':
+      return 'Updating tasks & reminders…';
+    case 'draft_message':
+    case 'update_draft':
+      return 'Preparing draft…';
+    case 'document_start':
+    case 'document_write_section':
+    case 'document_publish':
+      return 'Writing document…';
+    case 'remember_context':
+    case 'forget_memory':
+      return 'Updating memory…';
+    default:
+      return 'Working on it…';
+  }
+}
 
 /**
  * Retires a truncation repair ticket once its issued request produced a
@@ -266,6 +328,7 @@ export interface AgentHandlerOptions {
   telegramBotToken?: string;
   fetchFn?: FetchFn;
   maxRoundsPerSlice?: number;
+  maxSliceDurationMs?: number;
   limits?: AgentLimitsConfig;
   retrieval?: Partial<RetrievalEnv>;
   clock?: () => Date;
@@ -343,23 +406,61 @@ export class AgentHandler implements TurnHandler {
     }
 
     try {
-      // 1. Load run metadata and verify active status
-    const runRow = await ctx.db
-      .prepare(
-        `SELECT id, status, model_key, model_snapshot_json, thinking_snapshot_json, agent_progress_json, source_message_id, chat_id
-         FROM agent_runs WHERE id = ? AND workspace_id = ?`
-      )
-      .bind(ctx.runId, ctx.workspaceId)
-      .first<{
-        id: string;
-        status: string;
-        model_key: string | null;
-        model_snapshot_json: string | null;
-        thinking_snapshot_json: string | null;
-        agent_progress_json: string | null;
-        source_message_id: string | null;
-        chat_id: string | null;
-      }>();
+      // 1. Batched turn-start reads: run metadata, source actor + membership, chat author + model override, default model, and attachment counts
+    const startStmts: D1PreparedStatement[] = [
+      ctx.db
+        .prepare(
+          `SELECT id, status, model_key, model_snapshot_json, thinking_snapshot_json, agent_progress_json, source_message_id, chat_id
+           FROM agent_runs WHERE id = ? AND workspace_id = ?`,
+        )
+        .bind(ctx.runId, ctx.workspaceId),
+      ctx.sourceMessageId
+        ? ctx.db
+            .prepare(
+              `SELECT m.user_id,
+                      EXISTS (SELECT 1 FROM workspace_users wu WHERE wu.workspace_id = ? AND wu.user_id = m.user_id) AS is_member
+               FROM messages_in m WHERE m.id = ? AND m.workspace_id = ?`,
+            )
+            .bind(ctx.workspaceId, ctx.sourceMessageId, ctx.workspaceId)
+        : ctx.db.prepare(`SELECT NULL AS user_id, 0 AS is_member WHERE 1 = 0`),
+      ctx.chatId
+        ? ctx.db
+            .prepare(
+              `SELECT c.author_user_id,
+                      EXISTS (SELECT 1 FROM workspace_users wu WHERE wu.workspace_id = ? AND wu.user_id = c.author_user_id) AS is_member
+               FROM chats c WHERE c.id = ? AND c.workspace_id = ?`,
+            )
+            .bind(ctx.workspaceId, ctx.chatId, ctx.workspaceId)
+        : ctx.db.prepare(`SELECT NULL AS author_user_id, 0 AS is_member WHERE 1 = 0`),
+      ctx.db
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM message_image_attachments a
+              JOIN chat_messages cm ON cm.id = a.chat_message_id
+              WHERE (cm.run_id = ? OR cm.inbound_message_id = ?) AND cm.workspace_id = ? AND a.workspace_id = ?) AS img_count,
+             (SELECT COUNT(*) FROM message_document_attachments a
+              JOIN chat_messages cm ON cm.id = a.chat_message_id
+              WHERE (cm.run_id = ? OR cm.inbound_message_id = ?) AND cm.workspace_id = ? AND a.workspace_id = ?) AS doc_count,
+             (SELECT COUNT(*) FROM chat_messages cm
+              WHERE (cm.run_id = ? OR cm.inbound_message_id = ?) AND cm.workspace_id = ? AND cm.media_id IS NOT NULL) AS audio_count`,
+        )
+        .bind(
+          ctx.runId, ctx.sourceMessageId ?? '', ctx.workspaceId, ctx.workspaceId,
+          ctx.runId, ctx.sourceMessageId ?? '', ctx.workspaceId, ctx.workspaceId,
+          ctx.runId, ctx.sourceMessageId ?? '', ctx.workspaceId,
+        ),
+    ];
+    const startBatch = await ctx.db.batch(startStmts);
+    const runRow = ((startBatch[0]?.results ?? [])[0] as {
+      id: string;
+      status: string;
+      model_key: string | null;
+      model_snapshot_json: string | null;
+      thinking_snapshot_json: string | null;
+      agent_progress_json: string | null;
+      source_message_id: string | null;
+      chat_id: string | null;
+    } | undefined) ?? null;
 
     if (!runRow) {
       workerFailure('agent', 'turn refused: run row missing', { workspaceId: ctx.workspaceId, runId: ctx.runId });
@@ -375,29 +476,27 @@ export class AgentHandler implements TurnHandler {
       return { kind: 'failed', errorCode: 'run_inactive', errorMessage: `Run '${ctx.runId}' is '${runRow.status}', not running.` };
     }
 
-    // 2. Resolve acting member
-    let actorUserId = '';
-    if (ctx.sourceMessageId) {
-      const msgRow = await ctx.db
-        .prepare(`SELECT user_id FROM messages_in WHERE id = ? AND workspace_id = ?`)
-        .bind(ctx.sourceMessageId, ctx.workspaceId)
-        .first<{ user_id: string }>();
-      if (msgRow) actorUserId = msgRow.user_id;
-    }
-    if (!actorUserId && ctx.chatId) {
-      const chatRow = await ctx.db
-        .prepare(`SELECT author_user_id FROM chats WHERE id = ? AND workspace_id = ?`)
-        .bind(ctx.chatId, ctx.workspaceId)
-        .first<{ author_user_id: string }>();
-      if (chatRow) actorUserId = chatRow.author_user_id;
-    }
+    // 2. Resolve acting member and verify membership from the batched read
+    const msgActorRow = (startBatch[1]?.results ?? [])[0] as { user_id?: string | null; is_member?: number } | undefined;
+    const chatActorRow = (startBatch[2]?.results ?? [])[0] as { author_user_id?: string | null; is_member?: number } | undefined;
+    const actorUserId = (msgActorRow?.user_id || chatActorRow?.author_user_id || '') as string;
 
-    // Verify membership
-    const member = await ctx.db
-      .prepare(`SELECT 1 FROM workspace_users WHERE workspace_id = ? AND user_id = ?`)
-      .bind(ctx.workspaceId, actorUserId)
-      .first();
-    if (!member) {
+    const attachCounts = (startBatch[3]?.results ?? [])[0] as {
+      img_count?: number;
+      doc_count?: number;
+      audio_count?: number;
+    } | undefined;
+    const turnHasImageAttachments = Number(attachCounts?.img_count ?? 0) > 0;
+    const turnHasDocAttachments = Number(attachCounts?.doc_count ?? 0) > 0;
+    const turnHasAudioAttachment = Number(attachCounts?.audio_count ?? 0) > 0;
+
+    // Verify membership (already fetched in startBatch; zero extra D1 query).
+    const isMember = msgActorRow?.user_id
+      ? Number(msgActorRow.is_member ?? 0) === 1
+      : chatActorRow?.author_user_id
+        ? Number(chatActorRow.is_member ?? 0) === 1
+        : false;
+    if (!actorUserId || !isMember) {
       return { kind: 'failed', errorCode: 'not_member', errorMessage: 'Acting user is not an active workspace member.' };
     }
 
@@ -728,7 +827,9 @@ export class AgentHandler implements TurnHandler {
     }
 
     // 5. Bounded Slice Loop (Section 7.3)
-    const maxRounds = this.options?.maxRoundsPerSlice ?? 2;
+    const maxRounds = this.options?.maxRoundsPerSlice ?? 8;
+    const maxSliceDurationMs = this.options?.maxSliceDurationMs ?? 75_000;
+    const sliceStartMs = this.now().getTime();
     let roundsExecutedThisTurn = 0;
     // Reuse unchanged context across linked provider rounds within one turn:
     // a new steering input rewrites ctx.sourceText and committed mutating
@@ -736,6 +837,11 @@ export class AgentHandler implements TurnHandler {
     let contextMutationVersion = 0;
     let cachedContext: { sourceText: string; mutationVersion: number; value: AssembledTurnContext } | null = null;
     const vectorCache = new Map<string, number[]>();
+    // Per-slice read-only tool result cache (cleared whenever a mutation commits).
+    const readCallCache = new Map<string, CommandResult>();
+    // Per-slice current-turn attachment caches so Round 2+ never re-reads D1/R2.
+    let cachedTurnImages: { rows: ImageAttachmentRow[]; images: NonNullable<ProviderMessage['images']>; referenced: number } | null = null;
+    let cachedTurnDocs: Array<{ id: string; format: string; state: string; byte_size: number; filename: string | null }> | null = null;
     // Per-slice image content reuse: R2 bytes are read and encoded once per
     // execution slice, then replayed from memory on later rounds. Never
     // checkpointed, never shared across restarts; a resumed slice rebuilds
@@ -765,13 +871,16 @@ export class AgentHandler implements TurnHandler {
         return { kind: 'completed', replyText: progress.finalAnswer ?? '' };
       }
 
-      // Re-verify run still active before each slice
-      const statusCheck = await ctx.db
-        .prepare(`SELECT status FROM agent_runs WHERE id = ? AND workspace_id = ?`)
-        .bind(ctx.runId, ctx.workspaceId)
-        .first<{ status: string }>();
-      if (statusCheck?.status !== 'running') {
-        return { kind: 'failed', errorCode: 'run_inactive', errorMessage: `Run is no longer running (${statusCheck?.status}).` };
+      // Re-verify run still active before subsequent rounds (round 0 was just
+      // verified in startBatch).
+      if (roundsExecutedThisTurn > 0) {
+        const statusCheck = await ctx.db
+          .prepare(`SELECT status FROM agent_runs WHERE id = ? AND workspace_id = ?`)
+          .bind(ctx.runId, ctx.workspaceId)
+          .first<{ status: string }>();
+        if (statusCheck?.status !== 'running') {
+          return { kind: 'failed', errorCode: 'run_inactive', errorMessage: `Run is no longer running (${statusCheck?.status}).` };
+        }
       }
 
       // Phase A: Provider request needed
@@ -789,6 +898,7 @@ export class AgentHandler implements TurnHandler {
         // Authoritative assembled context (memory, summaries, preferences).
         // Reused across read-only rounds until steering or an actual state-mutating tool changes it.
         if (!cachedContext || cachedContext.sourceText !== ctx.sourceText || cachedContext.mutationVersion !== contextMutationVersion) {
+          const ctxStartMs = this.now().getTime();
           cachedContext = {
             sourceText: ctx.sourceText,
             mutationVersion: contextMutationVersion,
@@ -807,6 +917,9 @@ export class AgentHandler implements TurnHandler {
               vectorCache,
             }),
           };
+          if (progress.timing) {
+            progress.timing.contextMs = (progress.timing.contextMs ?? 0) + Math.max(0, this.now().getTime() - ctxStartMs);
+          }
         }
         const assembledContext = cachedContext.value;
 
@@ -984,7 +1097,7 @@ export class AgentHandler implements TurnHandler {
 
         let userAudio: ProviderMessage['audio'] | undefined = undefined;
         let attachedMediaId: string | null = null;
-        if (progress.roundIndex === 0 && this.options?.storage && (effectiveEntry?.capabilities.audio === 'supported' || Boolean(this.options?.providerAdapter))) {
+        if (turnHasAudioAttachment && progress.roundIndex === 0 && this.options?.storage && (effectiveEntry?.capabilities.audio === 'supported' || Boolean(this.options?.providerAdapter))) {
           const mediaRow = await ctx.db
             .prepare(
               `SELECT m.id, m.object_key, m.format, m.content_type
@@ -1046,41 +1159,48 @@ export class AgentHandler implements TurnHandler {
         // be loaded fails recoverably before spend instead of running blind.
         let userImages: NonNullable<ProviderMessage['images']> = [];
         let currentImageRefs = 0;
-        if (this.options?.storage) {
-          try {
-            const attached = await ctx.db
-              .prepare(
-                `SELECT m.id, m.object_key, m.format, m.content_type, m.state, m.expires_at, m.retained, m.byte_size
-                 FROM message_image_attachments a
-                 JOIN media_objects m ON m.id = a.media_id
-                 JOIN chat_messages cm ON cm.id = a.chat_message_id
-                 WHERE (cm.run_id = ? OR cm.inbound_message_id = ?) AND cm.workspace_id = ? AND a.workspace_id = ?
-                 ORDER BY a.position ASC
-                 LIMIT ?`,
-              )
-              .bind(ctx.runId, ctx.sourceMessageId ?? '', ctx.workspaceId, ctx.workspaceId, IMAGE_BOUNDS.MAX_PER_MESSAGE + 1)
-              .all<ImageAttachmentRow>();
-            const rows = attached.results ?? [];
-            currentImageRefs = rows.length;
-            for (const row of rows) deliveredKeys.add(deliveryKey(row.id, 'standard'));
-            const hydrated = await hydrateImageAttachments({
-              storage: this.options.storage,
-              images: this.options?.images,
-              rows,
-              detail: 'standard',
-              nowIso: this.nowIso(),
-              workspaceId: ctx.workspaceId,
-              runId: ctx.runId,
-              cache: imageContentCache,
-            });
-            userImages = hydrated.images;
-          } catch (err) {
-            workerFailure('agent', 'failed to load image attachments for native processing', {
-              workspaceId: ctx.workspaceId,
-              runId: ctx.runId,
-              error: String(err),
-            });
-            userImages = [];
+        if (turnHasImageAttachments && this.options?.storage) {
+          if (cachedTurnImages) {
+            currentImageRefs = cachedTurnImages.referenced;
+            userImages = cachedTurnImages.images;
+            for (const row of cachedTurnImages.rows) deliveredKeys.add(deliveryKey(row.id, 'standard'));
+          } else {
+            try {
+              const attached = await ctx.db
+                .prepare(
+                  `SELECT m.id, m.object_key, m.format, m.content_type, m.state, m.expires_at, m.retained, m.byte_size
+                   FROM message_image_attachments a
+                   JOIN media_objects m ON m.id = a.media_id
+                   JOIN chat_messages cm ON cm.id = a.chat_message_id
+                   WHERE (cm.run_id = ? OR cm.inbound_message_id = ?) AND cm.workspace_id = ? AND a.workspace_id = ?
+                   ORDER BY a.position ASC
+                   LIMIT ?`,
+                )
+                .bind(ctx.runId, ctx.sourceMessageId ?? '', ctx.workspaceId, ctx.workspaceId, IMAGE_BOUNDS.MAX_PER_MESSAGE + 1)
+                .all<ImageAttachmentRow>();
+              const rows = attached.results ?? [];
+              currentImageRefs = rows.length;
+              for (const row of rows) deliveredKeys.add(deliveryKey(row.id, 'standard'));
+              const hydrated = await hydrateImageAttachments({
+                storage: this.options.storage,
+                images: this.options?.images,
+                rows,
+                detail: 'standard',
+                nowIso: this.nowIso(),
+                workspaceId: ctx.workspaceId,
+                runId: ctx.runId,
+                cache: imageContentCache,
+              });
+              userImages = hydrated.images;
+              cachedTurnImages = { rows, images: userImages, referenced: currentImageRefs };
+            } catch (err) {
+              workerFailure('agent', 'failed to load image attachments for native processing', {
+                workspaceId: ctx.workspaceId,
+                runId: ctx.runId,
+                error: String(err),
+              });
+              userImages = [];
+            }
           }
         }
 
@@ -1100,40 +1220,45 @@ export class AgentHandler implements TurnHandler {
         }
 
         // Load message document attachments (PDFs, text, markdown, or pasted text files)
-        try {
-          const docAttached = await ctx.db
-            .prepare(
-              `SELECT m.id, m.format, m.state, m.byte_size, m.filename
-               FROM message_document_attachments a
-               JOIN media_objects m ON m.id = a.media_id
-               JOIN chat_messages cm ON cm.id = a.chat_message_id
-               WHERE (cm.run_id = ? OR cm.inbound_message_id = ?) AND cm.workspace_id = ? AND a.workspace_id = ?
-               ORDER BY a.position ASC
-               LIMIT ?`,
-            )
-            .bind(ctx.runId, ctx.sourceMessageId ?? '', ctx.workspaceId, ctx.workspaceId, DOCUMENT_BOUNDS.MAX_PER_MESSAGE + 1)
-            .all<{ id: string; format: string; state: string; byte_size: number; filename: string | null }>();
-          const docRows = docAttached.results ?? [];
-          if (docRows.length > 0) {
-            const userMessage = conversationMessages[conversationMessages.length - 1];
-            if (userMessage && userMessage.role === 'user') {
-              const docLines = docRows.map((d) => {
-                const name = d.filename || 'Document';
-                const isPasted = name === 'Pasted text.txt';
-                return isPasted
-                  ? `[Attached document: Pasted text.txt (media_id: "${d.id}", size: ${d.byte_size} bytes). The user pasted oversized text which was saved as an attached file. Read this document using read_document (media_id: "${d.id}") before replying.]`
-                  : `[Attached document: ${name} (media_id: "${d.id}", format: ${d.format}, size: ${d.byte_size} bytes). Use read_document with media_id: "${d.id}" to inspect its content.]`;
-              });
-              const attachmentNote = '\n\n' + docLines.join('\n');
-              userMessage.text = (userMessage.text || '') + attachmentNote;
+        if (turnHasDocAttachments) {
+          try {
+            if (!cachedTurnDocs) {
+              const docAttached = await ctx.db
+                .prepare(
+                  `SELECT m.id, m.format, m.state, m.byte_size, m.filename
+                   FROM message_document_attachments a
+                   JOIN media_objects m ON m.id = a.media_id
+                   JOIN chat_messages cm ON cm.id = a.chat_message_id
+                   WHERE (cm.run_id = ? OR cm.inbound_message_id = ?) AND cm.workspace_id = ? AND a.workspace_id = ?
+                   ORDER BY a.position ASC
+                   LIMIT ?`,
+                )
+                .bind(ctx.runId, ctx.sourceMessageId ?? '', ctx.workspaceId, ctx.workspaceId, DOCUMENT_BOUNDS.MAX_PER_MESSAGE + 1)
+                .all<{ id: string; format: string; state: string; byte_size: number; filename: string | null }>();
+              cachedTurnDocs = docAttached.results ?? [];
             }
+            const docRows = cachedTurnDocs;
+            if (docRows.length > 0) {
+              const userMessage = conversationMessages[conversationMessages.length - 1];
+              if (userMessage && userMessage.role === 'user') {
+                const docLines = docRows.map((d) => {
+                  const name = d.filename || 'Document';
+                  const isPasted = name === 'Pasted text.txt';
+                  return isPasted
+                    ? `[Attached document: Pasted text.txt (media_id: "${d.id}", size: ${d.byte_size} bytes). The user pasted oversized text which was saved as an attached file. Read this document using read_document (media_id: "${d.id}") before replying.]`
+                    : `[Attached document: ${name} (media_id: "${d.id}", format: ${d.format}, size: ${d.byte_size} bytes). Use read_document with media_id: "${d.id}" to inspect its content.]`;
+                });
+                const attachmentNote = '\n\n' + docLines.join('\n');
+                userMessage.text = (userMessage.text || '') + attachmentNote;
+              }
+            }
+          } catch (docErr) {
+            workerFailure('agent', 'failed to query document attachments', {
+              workspaceId: ctx.workspaceId,
+              runId: ctx.runId,
+              error: String(docErr),
+            });
           }
-        } catch (docErr) {
-          workerFailure('agent', 'failed to query document attachments', {
-            workspaceId: ctx.workspaceId,
-            runId: ctx.runId,
-            error: String(docErr),
-          });
         }
 
         if (attachedMediaId && userAudio) {
@@ -1265,7 +1390,10 @@ export class AgentHandler implements TurnHandler {
                 role: 'tool',
                 toolCallId: res.callId,
                 name: res.name,
-                text: JSON.stringify(res.result),
+                text: serializeToolResultForModel(res.name, res.result, {
+                  historical: PARALLEL_READ_ONLY_TOOLS.has(res.name),
+                  maxChars: PARALLEL_READ_ONLY_TOOLS.has(res.name) ? 4_000 : 14_000,
+                }),
               });
               pushViewedImages(res.callId, res.name);
             }
@@ -1343,8 +1471,11 @@ export class AgentHandler implements TurnHandler {
         }
         if (modelSnapshot.provider === 'gemini' && thinkingRequest.kind !== 'gemini_level') {
           thinkingRequest = { kind: 'provider_default' };
-        } else if (modelSnapshot.provider === 'opencode_go' && thinkingRequest.kind !== 'go_responses_effort') {
-          thinkingRequest = { kind: 'provider_default' };
+        } else if (modelSnapshot.provider === 'opencode_go') {
+          const expectedKind = modelSnapshot.endpointFamily === 'go-chat-completions' ? 'go_chat_effort' : 'go_responses_effort';
+          if (thinkingRequest.kind !== expectedKind) {
+            thinkingRequest = { kind: 'provider_default' };
+          }
         }
 
         // Logical provider-request sequence within this turn. Every built
@@ -1368,7 +1499,7 @@ export class AgentHandler implements TurnHandler {
                 callId: r.callId,
                 name: r.name,
                 arguments: typeof r.args === 'string' ? r.args : JSON.stringify(r.args ?? {}),
-                resultText: JSON.stringify(r.result),
+                resultText: serializeToolResultForModel(r.name, r.result, { historical: false, maxChars: 14_000 }),
                 // Ephemeral pixels for linked continuations only; the durable
                 // result carries references, never bytes.
                 ...(viewedImagesByCallId.get(r.callId)
@@ -1517,6 +1648,7 @@ export class AgentHandler implements TurnHandler {
             },
             () => ctx.signal?.aborted ?? false,
             generation,
+            (items) => publishAgentActivityBatch(ctx, items),
           );
 
           let publishTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
@@ -1546,6 +1678,9 @@ export class AgentHandler implements TurnHandler {
               }
             };
             collectedRound = await collectAndValidateProviderStream(publicStream());
+            if (progress.timing) {
+              progress.timing.providerMs = (progress.timing.providerMs ?? 0) + Math.max(0, Date.now() - roundStartMs);
+            }
             streamOutcome = 'complete';
             clearInterval(publishTimer);
             publishTimer = null;
@@ -1871,55 +2006,325 @@ export class AgentHandler implements TurnHandler {
         }
       }
 
-      // Phase B: Execute planned tools
+      // Phase B: Execute planned tools (parallel read-only batching + duplicate short-circuit)
       if (progress.phase === 'tools_executing' && progress.currentRound) {
         const calls = progress.currentRound.assistantCalls;
+        const parseReceiptResult = (row: { result_status: string; result_json: string }): CommandResult => {
+          let parsed: unknown = null;
+          try {
+            parsed = JSON.parse(row.result_json);
+          } catch {
+            parsed = null;
+          }
+          if (parsed && typeof parsed === 'object' && 'status' in parsed && typeof (parsed as Record<string, unknown>).status === 'string') {
+            return parsed as unknown as CommandResult;
+          }
+          return {
+            status: (row.result_status as unknown) || 'applied',
+            affected_resource_ids: [],
+            data: parsed,
+          } as unknown as CommandResult;
+        };
+        const toolTargetFor = (args: unknown): string | null => {
+          const argsRecord = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+          const raw =
+            typeof argsRecord['name'] === 'string'
+              ? argsRecord['name']
+              : typeof argsRecord['query'] === 'string'
+                ? argsRecord['query']
+                : typeof argsRecord['title'] === 'string'
+                  ? argsRecord['title']
+                  : typeof argsRecord['entity_name'] === 'string'
+                    ? argsRecord['entity_name']
+                    : null;
+          return raw ? raw.slice(0, 80) : null;
+        };
 
         while (progress.nextToolIndex < calls.length) {
-          const call = calls[progress.nextToolIndex]!;
-          const actionId = `${ctx.runId}_r${progress.roundIndex}_t${progress.nextToolIndex}`;
+          const batchStartMs = this.now().getTime();
+          const startIdx = progress.nextToolIndex;
+          const firstCall = calls[startIdx]!;
+
+          // Steering supersession before starting the next tool or read-only batch.
+          if (await consumeSteering()) { roundsExecutedThisTurn++; continue slice; }
+
+          // Collect a contiguous batch of up to MAX_PARALLEL_READ_TOOLS side-effect-free calls.
+          const canParallelize = PARALLEL_READ_ONLY_TOOLS.has(firstCall.name);
+          const batchCalls: Array<{ idx: number; call: AssistantCall; actionId: string }> = [];
+          if (canParallelize) {
+            for (let i = startIdx; i < calls.length && batchCalls.length < MAX_PARALLEL_READ_TOOLS; i++) {
+              const c = calls[i]!;
+              if (!PARALLEL_READ_ONLY_TOOLS.has(c.name)) break;
+              batchCalls.push({ idx: i, call: c, actionId: `${ctx.runId}_r${progress.roundIndex}_t${i}` });
+            }
+          } else {
+            batchCalls.push({ idx: startIdx, call: firstCall, actionId: `${ctx.runId}_r${progress.roundIndex}_t${startIdx}` });
+          }
+
+          if (batchCalls.length > 1) {
+            // Parallel read-only tool batch: one pre-read batch, concurrent execution, one saveProgress.
+            telegramDraft?.updateStatus(humanToolLabel(firstCall.name));
+            const argsHashes = await Promise.all(batchCalls.map((b) => hashStepArguments(b.call.args)));
+            const todayUtc = this.nowIso().slice(0, 10);
+            const preReadStmts: D1PreparedStatement[] = [
+              ctx.db
+                .prepare(`SELECT action_id, result_status, result_json FROM action_receipts WHERE workspace_id = ? AND action_id IN (${batchCalls.map(() => '?').join(',')})`)
+                .bind(ctx.workspaceId, ...batchCalls.map((b) => b.actionId)),
+              ctx.db
+                .prepare(`SELECT COALESCE(MAX(step_index), -1) + 1 AS next_index FROM run_steps WHERE run_id = ?`)
+                .bind(ctx.runId),
+              ctx.db
+                .prepare(`SELECT business_revision FROM workspaces WHERE id = ?`)
+                .bind(ctx.workspaceId),
+              this.options?.limits?.maxDailyActions
+                ? ctx.db
+                    .prepare(`SELECT action_count FROM workspace_daily_actions WHERE workspace_id = ? AND date_utc = ?`)
+                    .bind(ctx.workspaceId, todayUtc)
+                : ctx.db.prepare(`SELECT 0 AS action_count`),
+              ...batchCalls.map((b, i) =>
+                ctx.db
+                  .prepare(
+                    `SELECT id, step_index FROM run_steps
+                     WHERE run_id = ? AND tool_name = ? AND arguments_hash = ? AND status = 'planned'
+                     ORDER BY step_index ASC LIMIT 1`,
+                  )
+                  .bind(ctx.runId, b.call.name, argsHashes[i]!),
+              ),
+            ];
+            const preBatch = await ctx.db.batch(preReadStmts);
+            const receiptByAction = new Map<string, { result_status: string; result_json: string }>();
+            for (const row of (preBatch[0]?.results ?? []) as Array<{ action_id: string; result_status: string; result_json: string }>) {
+              receiptByAction.set(row.action_id, row);
+            }
+            let nextAllocatedIndex = Number(((preBatch[1]?.results ?? [])[0] as { next_index?: number } | undefined)?.next_index ?? 0);
+            const currentRevision = Number(((preBatch[2]?.results ?? [])[0] as { business_revision?: number } | undefined)?.business_revision ?? 0);
+            if (this.options?.limits?.maxDailyActions) {
+              const dailyCountRow = (preBatch[3]?.results ?? [])[0] as { action_count?: number } | undefined;
+              if ((dailyCountRow?.action_count ?? 0) >= this.options.limits.maxDailyActions) {
+                return {
+                  kind: 'failed',
+                  errorCode: 'daily_action_limit_exceeded',
+                  errorMessage: `Workspace daily action limit (${this.options.limits.maxDailyActions}) exceeded.`,
+                };
+              }
+            }
+            const usedStepIndices = new Set<number>();
+            const stepIndexByPos: number[] = batchCalls.map((_, i) => {
+              const planned = (preBatch[4 + i]?.results ?? [])[0] as { step_index?: number } | undefined;
+              if (planned && typeof planned.step_index === 'number' && !usedStepIndices.has(planned.step_index)) {
+                usedStepIndices.add(planned.step_index);
+                return planned.step_index;
+              }
+              while (usedStepIndices.has(nextAllocatedIndex)) nextAllocatedIndex += 1;
+              const allocated = nextAllocatedIndex;
+              usedStepIndices.add(allocated);
+              nextAllocatedIndex += 1;
+              return allocated;
+            });
+
+            if (this.options?.testHooks?.beforeToolExecution) {
+              for (const b of batchCalls) {
+                await this.options.testHooks.beforeToolExecution(b.call, b.actionId);
+              }
+              if (await consumeSteering()) { roundsExecutedThisTurn++; continue slice; }
+            }
+
+            // Share in-flight execution when the model emits duplicate read-only calls in the same batch.
+            const batchInFlight = new Map<string, Promise<CommandResult>>();
+
+            const batchResults = await Promise.all(
+              batchCalls.map(async (b, i): Promise<{ b: typeof b; result: CommandResult }> => {
+                const existing = receiptByAction.get(b.actionId);
+                if (existing) {
+                  return { b, result: parseReceiptResult(existing) };
+                }
+                const cacheKey = `${b.call.name}:${argsHashes[i]!}`;
+                const cached = readCallCache.get(cacheKey);
+                const stepIndex = stepIndexByPos[i]!;
+                const toolTarget = toolTargetFor(b.call.args);
+                const persisted = await persistStep(ctx.db, {
+                  workspaceId: ctx.workspaceId,
+                  runId: ctx.runId,
+                  stepIndex,
+                  toolName: b.call.name,
+                  args: b.call.args,
+                  attemptId: ctx.attemptId,
+                  fence: ctx.fence,
+                  nowIso: this.nowIso(),
+                });
+                await publishAgentActivity(ctx, `step${stepIndex}_started`, 'step_started', {
+                  tool_name: b.call.name,
+                  step_index: stepIndex,
+                  ...(toolTarget ? { target: toolTarget } : {}),
+                });
+
+                let result: CommandResult;
+                if (cached) {
+                  result = cached;
+                  if (progress.timing) {
+                    progress.timing.duplicateReadsSkipped = (progress.timing.duplicateReadsSkipped ?? 0) + 1;
+                  }
+                } else {
+                  let promise = batchInFlight.get(cacheKey);
+                  if (promise) {
+                    if (progress.timing) {
+                      progress.timing.duplicateReadsSkipped = (progress.timing.duplicateReadsSkipped ?? 0) + 1;
+                    }
+                  } else {
+                    promise = executeAgentTool({
+                      db: ctx.db,
+                      storage: this.options?.storage,
+                      pdfQueue: this.options?.pdfQueue,
+                      browser: this.options?.browser,
+                      workspaceId: ctx.workspaceId,
+                      actorUserId,
+                      runId: ctx.runId,
+                      stepId: persisted.step.id,
+                      fence: ctx.fence,
+                      expectedBusinessRevision: currentRevision,
+                      actionId: b.actionId,
+                      sourceMessageId: ctx.sourceMessageId ?? undefined,
+                      chatId: ctx.chatId,
+                      sourceTrust: ctx.sourceTrust ?? 'member',
+                      sourceText: ctx.sourceText,
+                      recordsContext: ctx.recordsContext,
+                      toolName: b.call.name,
+                      toolArgs: b.call.args,
+                      maxDailyActions: this.options?.limits?.maxDailyActions,
+                      retrieval: this.options?.retrieval,
+                      vectorCache,
+                    });
+                    batchInFlight.set(cacheKey, promise);
+                  }
+                  result = await promise;
+                  if (result.status === 'applied') {
+                    readCallCache.set(cacheKey, result);
+                  }
+                }
+
+                await completeStep(ctx.db, persisted.step.id, ctx.attemptId, {
+                  resultJson: JSON.stringify(result),
+                  actionId: b.actionId,
+                  fence: ctx.fence,
+                  nowIso: this.nowIso(),
+                });
+                await publishAgentActivity(ctx, `step${stepIndex}_finished`, 'step_finished', {
+                  tool_name: b.call.name,
+                  step_index: stepIndex,
+                  status: ['applied', 'already_applied'].includes(result.status) ? 'succeeded' : 'failed',
+                  ...(toolTarget ? { target: toolTarget } : {}),
+                });
+                return { b, result };
+              }),
+            );
+
+            if (this.options?.testHooks?.afterToolExecution) {
+              for (const item of batchResults) {
+                await this.options.testHooks.afterToolExecution(item.b.call, item.b.actionId);
+              }
+            }
+
+            if (progress.timing) {
+              progress.timing.toolsMs = (progress.timing.toolsMs ?? 0) + Math.max(0, this.now().getTime() - batchStartMs);
+              progress.timing.toolCalls = (progress.timing.toolCalls ?? 0) + batchResults.length;
+            }
+
+            for (const item of batchResults) {
+              if (item.result.status === 'rejected' && item.result.error?.code === 'forbidden_key') {
+                return {
+                  kind: 'failed',
+                  errorCode: 'forbidden_key',
+                  errorMessage: item.result.error.message,
+                };
+              }
+              if (item.result.status === 'needs_clarification') {
+                const canonicalPendingOp = item.result.clarification?.pending_operation ?? (item.result as unknown as Record<string, unknown>)['pending_operation'] ?? {
+                  command: item.b.call.name,
+                  params: item.b.call.args,
+                };
+                progress.phase = 'clarification';
+                progress.pendingClarification = {
+                  question: item.result.clarification?.prompt || 'Clarification required.',
+                  intendedOperation: item.b.call.name,
+                  missingFields: item.result.clarification?.missing_fields || [],
+                  candidates: item.result.clarification?.candidates,
+                  callId: item.b.call.callId,
+                  actionId: item.b.actionId,
+                  proposedArguments: item.b.call.args as Record<string, unknown>,
+                  pendingOperation: canonicalPendingOp,
+                };
+                if (!(await this.saveProgress(ctx, progress))) {
+                  return { kind: 'failed', errorCode: 'lease_lost', errorMessage: 'Workspace lease lost or expired before saving progress.' };
+                }
+                return {
+                  kind: 'needs_input',
+                  question: progress.pendingClarification.question,
+                  intendedOperation: progress.pendingClarification.intendedOperation,
+                  missingFields: progress.pendingClarification.missingFields,
+                  candidates: progress.pendingClarification.candidates,
+                  pendingOperation: canonicalPendingOp,
+                };
+              }
+              progress.completedToolResults.push({
+                callId: item.b.call.callId,
+                actionId: item.b.actionId,
+                name: item.b.call.name,
+                args: item.b.call.args,
+                result: item.result,
+              });
+              progress.nextToolIndex += 1;
+            }
+            if (!(await this.saveProgress(ctx, progress))) {
+              return { kind: 'failed', errorCode: 'lease_lost', errorMessage: 'Workspace lease lost or expired before saving progress.' };
+            }
+            continue;
+          }
+
+          // Single tool path (mutations, control tools, or solitary read-only tool)
+          const call = firstCall;
+          const actionId = batchCalls[0]!.actionId;
 
           if (this.options?.testHooks?.beforeToolExecution) {
             await this.options.testHooks.beforeToolExecution(call, actionId);
+            if (await consumeSteering()) { roundsExecutedThisTurn++; continue slice; }
           }
 
-          // Steering supersession (including truncation-repair retirement)
-          // lives inside consumeSteering so intent and retirement persist
-          // together.
-          if (await consumeSteering()) { roundsExecutedThisTurn++; continue slice; }
-
-          // Check if this action ID was already committed (crash recovery idempotency)
-          const existingReceipt = await ctx.db
-            .prepare(`SELECT result_status, result_json FROM action_receipts WHERE workspace_id = ? AND action_id = ?`)
-            .bind(ctx.workspaceId, actionId)
-            .first<{ result_status: string; result_json: string }>();
+          // Batch pre-reads: action_receipts, daily action count, planned step, next step index, business revision
+          const argsHash = await hashStepArguments(call.args);
+          const todayUtc = this.nowIso().slice(0, 10);
+          const preSingle = await ctx.db.batch([
+            ctx.db
+              .prepare(`SELECT result_status, result_json FROM action_receipts WHERE workspace_id = ? AND action_id = ?`)
+              .bind(ctx.workspaceId, actionId),
+            this.options?.limits?.maxDailyActions
+              ? ctx.db
+                  .prepare(`SELECT action_count FROM workspace_daily_actions WHERE workspace_id = ? AND date_utc = ?`)
+                  .bind(ctx.workspaceId, todayUtc)
+              : ctx.db.prepare(`SELECT 0 AS action_count`),
+            ctx.db
+              .prepare(
+                `SELECT id, step_index, status, result_json, action_id, attempt_id
+                 FROM run_steps
+                 WHERE run_id = ? AND tool_name = ? AND arguments_hash = ? AND status = 'planned'
+                 ORDER BY step_index ASC LIMIT 1`,
+              )
+              .bind(ctx.runId, call.name, argsHash),
+            ctx.db
+              .prepare(`SELECT COALESCE(MAX(step_index), -1) + 1 AS next_index FROM run_steps WHERE run_id = ?`)
+              .bind(ctx.runId),
+            ctx.db
+              .prepare(`SELECT business_revision FROM workspaces WHERE id = ?`)
+              .bind(ctx.workspaceId),
+          ]);
+          const existingReceipt = ((preSingle[0]?.results ?? [])[0] as { result_status: string; result_json: string } | undefined) ?? null;
 
           let result: CommandResult;
 
           if (existingReceipt) {
-            let parsed: unknown = null;
-            try {
-              parsed = JSON.parse(existingReceipt.result_json);
-            } catch {
-              parsed = null;
-            }
-            if (parsed && typeof parsed === 'object' && 'status' in parsed && typeof (parsed as Record<string, unknown>).status === 'string') {
-              result = parsed as unknown as CommandResult;
-            } else {
-              result = {
-                status: (existingReceipt.result_status as unknown) || 'applied',
-                affected_resource_ids: [],
-                data: parsed,
-              } as unknown as CommandResult;
-            }
+            result = parseReceiptResult(existingReceipt);
           } else {
-            // Check daily actions limit if configured
             if (this.options?.limits?.maxDailyActions) {
-              const todayUtc = this.nowIso().slice(0, 10);
-              const dailyCountRow = await ctx.db
-                .prepare(`SELECT action_count FROM workspace_daily_actions WHERE workspace_id = ? AND date_utc = ?`)
-                .bind(ctx.workspaceId, todayUtc)
-                .first<{ action_count: number }>();
+              const dailyCountRow = (preSingle[1]?.results ?? [])[0] as { action_count?: number } | undefined;
               if ((dailyCountRow?.action_count ?? 0) >= this.options.limits.maxDailyActions) {
                 return {
                   kind: 'failed',
@@ -1929,24 +2334,11 @@ export class AgentHandler implements TurnHandler {
               }
             }
 
-            // Allocate next step in run_steps: reuse planned step if present, otherwise contiguous index (F02)
-            const argsHash = await hashStepArguments(call.args);
-            const plannedStep = await ctx.db
-              .prepare(
-                `SELECT id, step_index, status, result_json, action_id, attempt_id
-                 FROM run_steps
-                 WHERE run_id = ? AND tool_name = ? AND arguments_hash = ? AND status = 'planned'
-                 ORDER BY step_index ASC LIMIT 1`
-              )
-              .bind(ctx.runId, call.name, argsHash)
-              .first<Record<string, unknown>>();
-
-            let stepIndex: number;
-            if (plannedStep) {
-              stepIndex = Number(plannedStep['step_index']);
-            } else {
-              stepIndex = await nextStepIndex(ctx.db, ctx.runId);
-            }
+            const plannedStep = (preSingle[2]?.results ?? [])[0] as Record<string, unknown> | undefined;
+            const stepIndex = plannedStep
+              ? Number(plannedStep['step_index'])
+              : Number(((preSingle[3]?.results ?? [])[0] as { next_index?: number } | undefined)?.next_index ?? 0);
+            const currentRevision = Number(((preSingle[4]?.results ?? [])[0] as { business_revision?: number } | undefined)?.business_revision ?? 0);
 
             const persisted = await persistStep(ctx.db, {
               workspaceId: ctx.workspaceId,
@@ -1959,48 +2351,149 @@ export class AgentHandler implements TurnHandler {
               nowIso: this.nowIso(),
             });
 
-            const currentRevision = (await getWorkspaceRevision(ctx.db, ctx.workspaceId))?.business_revision ?? 0;
-            const argsRecord = (call.args && typeof call.args === 'object' ? call.args : {}) as Record<string, unknown>;
-            const toolTarget =
-              typeof argsRecord['name'] === 'string'
-                ? (argsRecord['name'] as string)
-                : typeof argsRecord['query'] === 'string'
-                  ? (argsRecord['query'] as string)
-                  : typeof argsRecord['title'] === 'string'
-                    ? (argsRecord['title'] as string)
-                    : typeof argsRecord['entity_name'] === 'string'
-                      ? (argsRecord['entity_name'] as string)
-                      : null;
+            const toolTarget = toolTargetFor(call.args);
+            telegramDraft?.updateStatus(humanToolLabel(call.name));
             await publishAgentActivity(ctx, `step${stepIndex}_started`, 'step_started', {
               tool_name: call.name,
               step_index: stepIndex,
-              ...(toolTarget ? { target: toolTarget.slice(0, 80) } : {}),
+              ...(toolTarget ? { target: toolTarget } : {}),
             });
 
-            // Execute through repository
-            result = await executeAgentTool({
-              db: ctx.db,
-              storage: this.options?.storage,
-              pdfQueue: this.options?.pdfQueue,
-              browser: this.options?.browser,
-              workspaceId: ctx.workspaceId,
-              actorUserId,
-              runId: ctx.runId,
-              stepId: persisted.step.id,
-              fence: ctx.fence,
-              expectedBusinessRevision: currentRevision,
-              actionId,
-              sourceMessageId: ctx.sourceMessageId ?? undefined,
-              chatId: ctx.chatId,
-              sourceTrust: ctx.sourceTrust ?? 'member',
-              sourceText: ctx.sourceText,
-              recordsContext: ctx.recordsContext,
-              toolName: call.name,
-              toolArgs: call.args,
-              maxDailyActions: this.options?.limits?.maxDailyActions,
-              retrieval: this.options?.retrieval,
-              vectorCache,
-            });
+            const readCacheKey = PARALLEL_READ_ONLY_TOOLS.has(call.name) ? `${call.name}:${argsHash}` : null;
+            const cachedRead = readCacheKey ? readCallCache.get(readCacheKey) : undefined;
+            if (cachedRead) {
+              result = cachedRead;
+              if (progress.timing) {
+                progress.timing.duplicateReadsSkipped = (progress.timing.duplicateReadsSkipped ?? 0) + 1;
+              }
+            } else {
+              result = await executeAgentTool({
+                db: ctx.db,
+                storage: this.options?.storage,
+                pdfQueue: this.options?.pdfQueue,
+                browser: this.options?.browser,
+                workspaceId: ctx.workspaceId,
+                actorUserId,
+                runId: ctx.runId,
+                stepId: persisted.step.id,
+                fence: ctx.fence,
+                expectedBusinessRevision: currentRevision,
+                actionId,
+                sourceMessageId: ctx.sourceMessageId ?? undefined,
+                chatId: ctx.chatId,
+                sourceTrust: ctx.sourceTrust ?? 'member',
+                sourceText: ctx.sourceText,
+                recordsContext: ctx.recordsContext,
+                toolName: call.name,
+                toolArgs: call.args,
+                maxDailyActions: this.options?.limits?.maxDailyActions,
+                retrieval: this.options?.retrieval,
+                vectorCache,
+              });
+              if (readCacheKey && result.status === 'applied') {
+                readCallCache.set(readCacheKey, result);
+              }
+            }
+
+            const finishedStatus = ['applied', 'already_applied'].includes(result.status)
+              ? 'succeeded'
+              : result.status === 'needs_clarification'
+                ? (Array.isArray((result.data as { applied_fields?: unknown } | undefined)?.applied_fields) &&
+                  ((result.data as { applied_fields?: unknown[] }).applied_fields?.length ?? 0) > 0)
+                  ? 'succeeded'
+                  : 'skipped'
+                : 'failed';
+            const canBatchPostTool =
+              !(result.status === 'rejected' && result.error?.code === 'daily_action_limit_exceeded') &&
+              !(result.status === 'rejected' && result.error?.code === 'forbidden_key') &&
+              result.status !== 'needs_clarification' &&
+              !this.options?.testHooks?.afterToolExecution;
+
+            if (canBatchPostTool) {
+              progress.completedToolResults.push({
+                callId: call.callId,
+                actionId,
+                name: call.name,
+                args: call.args,
+                result,
+              });
+              if (
+                MUTATING_TOOL_NAMES.has(call.name) &&
+                (result.status === 'applied' || result.committed_revision != null)
+              ) {
+                contextMutationVersion += 1;
+                readCallCache.clear();
+                if (!retrievalHintSent) {
+                  retrievalHintSent = true;
+                  publishRetrievalHint(undefined, { DISPATCH_QUEUE: this.options?.pdfQueue }, ctx.workspaceId);
+                }
+              }
+              progress.nextToolIndex += 1;
+              const isLastToolInRound = progress.nextToolIndex >= calls.length;
+              if (isLastToolInRound) {
+                const roundResults = progress.completedToolResults.filter((r) =>
+                  progress.currentRound!.assistantCalls.some((c) => c.callId === r.callId),
+                );
+                if (!progress.completedRounds) progress.completedRounds = [];
+                progress.completedRounds.push({
+                  roundIndex: progress.roundIndex,
+                  assistantCalls: progress.currentRound!.assistantCalls,
+                  toolResults: roundResults,
+                  continuation: progress.currentRound!.continuation,
+                  usage: progress.currentRound!.usage,
+                });
+                dropSupersededContinuations(progress);
+                progress.phase = 'provider_pending';
+                progress.roundIndex += 1;
+                progress.currentRound = undefined;
+                consumeTruncationRepair(progress);
+              }
+
+              const nowStep = this.nowIso();
+              const completeStmt = buildCompleteStepStatement(ctx.db, persisted.step.id, ctx.attemptId, {
+                resultJson: JSON.stringify(result),
+                actionId,
+                fence: ctx.fence,
+                nowIso: nowStep,
+              });
+              const actPayload = {
+                tool_name: call.name,
+                step_index: stepIndex,
+                status: finishedStatus,
+                ...(toolTarget ? { target: toolTarget } : {}),
+              };
+              const shouldEmitAct = Boolean(ctx.chatId && !ctx.signal?.aborted);
+              const actBuilt = shouldEmitAct
+                ? buildPublishActivityStatements(ctx, `step${stepIndex}_finished`, 'step_finished', actPayload, nowStep)
+                : null;
+              const saveStmt = this.buildSaveProgressStatement(ctx, progress, nowStep);
+              const batchStmts: D1PreparedStatement[] = actBuilt
+                ? [completeStmt, ...actBuilt.statements, saveStmt]
+                : [completeStmt, saveStmt];
+              const batchRes = await ctx.db.batch(batchStmts);
+              const saveRes = batchRes[batchRes.length - 1];
+              if (actBuilt) {
+                broadcastCommittedActivity(ctx, actBuilt.descriptor, batchRes[2]);
+              }
+              if (progress.timing) {
+                progress.timing.toolsMs = (progress.timing.toolsMs ?? 0) + Math.max(0, this.now().getTime() - batchStartMs);
+                progress.timing.toolCalls = (progress.timing.toolCalls ?? 0) + 1;
+              }
+              if ((saveRes?.meta?.changes ?? 0) !== 1) {
+                return { kind: 'failed', errorCode: 'lease_lost', errorMessage: 'Workspace lease lost or expired before saving progress.' };
+              }
+              if (isLastToolInRound) {
+                roundsExecutedThisTurn += 1;
+                if (roundsExecutedThisTurn >= maxRounds || this.now().getTime() - sliceStartMs >= maxSliceDurationMs) {
+                  return {
+                    kind: 'continuation',
+                    progressJson: JSON.stringify(progress),
+                  };
+                }
+                break;
+              }
+              continue;
+            }
 
             // Complete step
             await completeStep(ctx.db, persisted.step.id, ctx.attemptId, {
@@ -2012,17 +2505,8 @@ export class AgentHandler implements TurnHandler {
             await publishAgentActivity(ctx, `step${stepIndex}_finished`, 'step_finished', {
               tool_name: call.name,
               step_index: stepIndex,
-              status: ['applied', 'already_applied'].includes(result.status)
-                ? 'succeeded'
-                : result.status === 'needs_clarification'
-                  // A mixed commit saved facts before parking its question:
-                  // expose the save instead of labelling the step skipped.
-                  ? (Array.isArray((result.data as { applied_fields?: unknown } | undefined)?.applied_fields) &&
-                    ((result.data as { applied_fields?: unknown[] }).applied_fields?.length ?? 0) > 0)
-                    ? 'succeeded'
-                    : 'skipped'
-                  : 'failed',
-              ...(toolTarget ? { target: toolTarget.slice(0, 80) } : {}),
+              status: finishedStatus,
+              ...(toolTarget ? { target: toolTarget } : {}),
             });
 
             if (result.status === 'rejected' && result.error?.code === 'daily_action_limit_exceeded') {
@@ -2032,10 +2516,6 @@ export class AgentHandler implements TurnHandler {
                 errorMessage: result.error.message,
               };
             }
-            // Forged authority keys are never correctable: abort the run
-            // before siblings mutate or a later round retries the forgery.
-            // Validation already rejected before any write, so aborting here
-            // preserves zero business effects.
             if (result.status === 'rejected' && result.error?.code === 'forbidden_key') {
               return {
                 kind: 'failed',
@@ -2043,6 +2523,11 @@ export class AgentHandler implements TurnHandler {
                 errorMessage: result.error.message,
               };
             }
+          }
+
+          if (progress.timing) {
+            progress.timing.toolsMs = (progress.timing.toolsMs ?? 0) + Math.max(0, this.now().getTime() - batchStartMs);
+            progress.timing.toolCalls = (progress.timing.toolCalls ?? 0) + 1;
           }
 
           if (this.options?.testHooks?.afterToolExecution) {
@@ -2093,6 +2578,7 @@ export class AgentHandler implements TurnHandler {
             (result.status === 'applied' || result.committed_revision != null)
           ) {
             contextMutationVersion += 1;
+            readCallCache.clear();
             if (!retrievalHintSent) {
               retrievalHintSent = true;
               publishRetrievalHint(undefined, { DISPATCH_QUEUE: this.options?.pdfQueue }, ctx.workspaceId);
@@ -2105,38 +2591,38 @@ export class AgentHandler implements TurnHandler {
           }
         }
 
-        // All tools in current round completed: transition to provider_pending for next round
-        const roundResults = progress.completedToolResults.filter((r) =>
-          progress.currentRound!.assistantCalls.some((c) => c.callId === r.callId),
-        );
-        if (!progress.completedRounds) progress.completedRounds = [];
-        progress.completedRounds.push({
-          roundIndex: progress.roundIndex,
-          assistantCalls: progress.currentRound.assistantCalls,
-          toolResults: roundResults,
-          continuation: progress.currentRound.continuation,
-          usage: progress.currentRound.usage,
-        });
-        dropSupersededContinuations(progress);
+        if (progress.phase === 'tools_executing' && progress.currentRound) {
+          // All tools in current round completed: transition to provider_pending for next round
+          const roundResults = progress.completedToolResults.filter((r) =>
+            progress.currentRound!.assistantCalls.some((c) => c.callId === r.callId),
+          );
+          if (!progress.completedRounds) progress.completedRounds = [];
+          progress.completedRounds.push({
+            roundIndex: progress.roundIndex,
+            assistantCalls: progress.currentRound.assistantCalls,
+            toolResults: roundResults,
+            continuation: progress.currentRound.continuation,
+            usage: progress.currentRound.usage,
+          });
+          dropSupersededContinuations(progress);
 
-        progress.phase = 'provider_pending';
-        progress.roundIndex += 1;
-        progress.currentRound = undefined;
-        // The repair-issued round's result is durably consumed with this
-        // checkpoint; retire its ticket in the same save.
-        consumeTruncationRepair(progress);
-        if (!(await this.saveProgress(ctx, progress))) {
-          return { kind: 'failed', errorCode: 'lease_lost', errorMessage: 'Workspace lease lost or expired before saving progress.' };
-        }
+          progress.phase = 'provider_pending';
+          progress.roundIndex += 1;
+          progress.currentRound = undefined;
+          consumeTruncationRepair(progress);
+          if (!(await this.saveProgress(ctx, progress))) {
+            return { kind: 'failed', errorCode: 'lease_lost', errorMessage: 'Workspace lease lost or expired before saving progress.' };
+          }
 
-        roundsExecutedThisTurn += 1;
+          roundsExecutedThisTurn += 1;
 
-        // If slice limit reached, checkpoint and return continuation
-        if (roundsExecutedThisTurn >= maxRounds) {
-          return {
-            kind: 'continuation',
-            progressJson: JSON.stringify(progress),
-          };
+          // If slice limit or soft slice duration reached, checkpoint and return continuation
+          if (roundsExecutedThisTurn >= maxRounds || this.now().getTime() - sliceStartMs >= maxSliceDurationMs) {
+            return {
+              kind: 'continuation',
+              progressJson: JSON.stringify(progress),
+            };
+          }
         }
       }
     }
@@ -2153,9 +2639,12 @@ export class AgentHandler implements TurnHandler {
     }
   }
 
-  private async saveProgress(ctx: TurnContext, progress: DurableAgentProgress): Promise<boolean> {
-    const nowIso = this.nowIso();
-    const res = await ctx.db
+  private buildSaveProgressStatement(
+    ctx: TurnContext,
+    progress: DurableAgentProgress,
+    nowIso = this.nowIso(),
+  ): D1PreparedStatement {
+    return ctx.db
       .prepare(
         `UPDATE agent_runs
          SET agent_progress_json = ?, updated_at = ?
@@ -2168,7 +2657,7 @@ export class AgentHandler implements TurnHandler {
              SELECT 1 FROM chat_messages cm JOIN run_activity a ON a.run_id = cm.run_id
              WHERE cm.run_id = agent_runs.id AND cm.sequence > ? AND a.type = 'message_accepted'
                AND json_extract(a.payload_json, '$.steering_message_id') = cm.id
-           ))`
+           ))`,
       )
       .bind(
         JSON.stringify(progress),
@@ -2182,8 +2671,11 @@ export class AgentHandler implements TurnHandler {
         nowIso,
         progress.phase,
         progress.lastSteeringSequence ?? 0,
-      )
-      .run();
+      );
+  }
+
+  private async saveProgress(ctx: TurnContext, progress: DurableAgentProgress): Promise<boolean> {
+    const res = await this.buildSaveProgressStatement(ctx, progress).run();
     return (res.meta.changes ?? 0) === 1;
   }
 }

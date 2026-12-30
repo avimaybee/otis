@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import TextareaAutosize from 'react-textarea-autosize';
 import type { CommandDescriptor, ModelOption, VoiceMediaSummary } from '@otis/contracts';
 import { DOMAIN_BOUNDS, IMAGE_BOUNDS, DOCUMENT_BOUNDS } from '@otis/contracts';
@@ -10,7 +10,9 @@ import { useMediaQuery } from '../hooks/useMediaQuery.js';
 import { useVoiceRecorder, type VoiceController, type VoiceRecorderEnvironment, type VoiceRecorderScope } from '../hooks/useVoiceRecorder.js';
 import { ChevronDownIcon, CloseIcon, FileTextIcon, ImageIcon, MicIcon, PlusIcon, SendIcon, StopIcon } from './icons.js';
 import { VoiceCapturePanel } from './VoiceCapturePanel.js';
-import { Command, CommandItem, CommandList } from './ui/command.js';
+const SlashCommandMenu = lazy(() =>
+  import('./SlashCommandMenu.js').then((m) => ({ default: m.SlashCommandMenu })),
+);
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -843,11 +845,19 @@ export function Composer({ disabled, disabledReason, running, commands, models =
     : announcement || voiceError || error || (modelsLoading ? 'Checking available model…' : !modelReady ? 'Choose a model to start. Connections are in Settings.' : voiceStorageWarning || '');
 
   return <div className="otis-composer"><div className="otis-composer__inner">
-    {pickerOpen && <Command label={modelQuery ? 'Models' : thinkingQuery ? 'Thinking effort options' : 'Commands'} value={suggestions[activeIndex]?.insert ?? ''} onValueChange={next => { const found = suggestions.findIndex(row => row.insert === next); if (found >= 0) setIndex(found); }} shouldFilter={false} loop>
-      <CommandList id={`${id}-picker`}>
-        {suggestions.map((row, rowIndex) => <CommandItem key={row.name} id={`${id}-option-${rowIndex}`} value={row.insert} disabled={controlPending} onSelect={() => void select(rowIndex)}><span>{row.label}</span>{row.summary && <small className="text-xs">{row.summary}</small>}</CommandItem>)}
-      </CommandList>
-    </Command>}
+    {pickerOpen && (
+      <Suspense fallback={null}>
+        <SlashCommandMenu
+          id={id}
+          label={modelQuery ? 'Models' : thinkingQuery ? 'Thinking effort options' : 'Commands'}
+          suggestions={suggestions}
+          activeIndex={activeIndex}
+          controlPending={controlPending}
+          onIndexChange={setIndex}
+          onSelect={(rowIndex) => void select(rowIndex)}
+        />
+      </Suspense>
+    )}
     <div
       className={`otis-composer__field relative flex flex-col gap-2${dragActive ? ' rounded-2xl ring-2 ring-highlight' : ''}`}
       onDragEnter={handleDragEnter}
@@ -946,6 +956,7 @@ export function Composer({ disabled, disabledReason, running, commands, models =
         <div className="grid min-h-[76px] grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 rounded-2xl border border-border/40 bg-card py-2 pr-2 pl-3 transition-colors duration-150 focus-within:border-border">
           <label className="otis-visually-hidden" htmlFor={id}>{placeholder}</label>
           <TextareaAutosize id={id} ref={input} name="message" minRows={1} maxRows={6} className="otis-composer__input col-span-2 col-start-1 row-start-1 max-h-36 min-h-6 w-full min-w-0 resize-none bg-transparent text-base leading-6 outline-none placeholder:text-muted-foreground" placeholder={disabled ? disabledReason ?? placeholder : placeholder} autoComplete="off" value={value} disabled={disabled}
+            onFocus={() => { void import('./SlashCommandMenu.js'); }}
             {...(statusText ? { 'aria-describedby': `${id}-status` } : {})} aria-haspopup="listbox" aria-expanded={pickerOpen ? 'true' : undefined} aria-controls={pickerOpen ? `${id}-picker` : undefined} aria-activedescendant={pickerOpen && suggestions[activeIndex] ? `${id}-option-${activeIndex}` : undefined} aria-autocomplete="list"
             onChange={event => {
               commitDraft(event.target.value); setDismissed(false); setIndex(0);

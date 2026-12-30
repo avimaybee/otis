@@ -12,6 +12,7 @@ import type {
   ActivityPageResponse,
   Chat,
   ChatDetailResponse,
+  ChatSnapshotResponse,
   ClarificationReplyResponse,
   ClarificationSummary,
   CommandRegistryResponse,
@@ -289,6 +290,12 @@ export const api = {
       headers: expectedUserId ? { 'x-expected-user-id': expectedUserId } : undefined,
       body: JSON.stringify({ client_message_id: clientMessageId, text, presentation: 'control' }),
     }),
+
+  chatSnapshot: (workspaceId: string, chatId: string, signal?: AbortSignal) =>
+    request<ChatSnapshotResponse>(
+      `/api/workspaces/${workspaceId}/chats/${chatId}/snapshot`,
+      signal ? { signal } : undefined,
+    ),
 
   activity: (workspaceId: string, chatId: string, after: number, signal?: AbortSignal) =>
     request<ActivityPageResponse>(

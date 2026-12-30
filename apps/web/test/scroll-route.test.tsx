@@ -632,6 +632,7 @@ function chatMessage(chatId: string, id: string, text: string): ChatMessage {
 }
 
 function routeMocks(chats: Chat[], messagesByChat: Record<string, ChatMessage[]>) {
+  vi.spyOn(api, 'chatSnapshot').mockRejectedValue(new ApiError(404, 'not_found', 'API endpoint not found.'));
   vi.spyOn(api, 'listChats').mockImplementation(async () => ({ chats }));
   vi.spyOn(api, 'commands').mockResolvedValue({ surface: 'web', commands: [] });
   vi.spyOn(api, 'models').mockResolvedValue({ models: [], current_command_key: null, default_command_key: null });
@@ -674,18 +675,17 @@ describe('008C typed navigation and drawer', () => {
       members: { [USER]: 'Avi' },
     });
     await React.act(async () => (view.host.querySelector('[aria-label="Open history"]') as HTMLElement).click());
-    expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeTruthy();
+    await vi.waitFor(() => expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeTruthy());
     const beta = Array.from(document.querySelectorAll('.otis-nav__row')).find(row =>
       row.textContent?.includes('Beta'),
     ) as HTMLElement;
     expect(beta).toBeTruthy();
     await React.act(async () => beta.click());
-    await React.act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 0));
+    await vi.waitFor(() => {
+      expect(location.search).toBe(`?workspace=${WS}&chat=chat_B`);
+      expect(view.host.textContent).toContain('Beta note');
+      expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeNull();
     });
-    expect(location.search).toBe(`?workspace=${WS}&chat=chat_B`);
-    expect(view.host.textContent).toContain('Beta note');
-    expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeNull();
     await view.unmount();
   });
 
@@ -697,7 +697,7 @@ describe('008C typed navigation and drawer', () => {
       members: { [USER]: 'Avi' },
     });
     await React.act(async () => (view.host.querySelector('[aria-label="Open history"]') as HTMLElement).click());
-    expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeTruthy();
+    await vi.waitFor(() => expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeTruthy());
     const searchBefore = location.search;
     await React.act(async () => {
       window.dispatchEvent(new PopStateEvent('popstate'));
@@ -717,7 +717,7 @@ describe('008C typed navigation and drawer', () => {
     const trigger = view.host.querySelector('[aria-label="Open history"]') as HTMLElement;
     trigger.focus();
     await React.act(async () => trigger.click());
-    expect(document.activeElement?.getAttribute('aria-label')).toBe('Close history');
+    await vi.waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('Close history'));
     await React.act(async () => (document.querySelector('[aria-label="Close history"]') as HTMLElement).click());
     expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeNull();
     expect(document.activeElement).toBe(trigger);
@@ -768,6 +768,7 @@ describe('008C typed navigation and drawer', () => {
   });
 
   it('shows an honest unavailable state with no cached private content', async () => {
+    vi.spyOn(api, 'chatSnapshot').mockRejectedValue(new ApiError(404, 'not_found', 'Chat not found in this workspace.'));
     vi.spyOn(api, 'listChats').mockResolvedValue({ chats: [] });
     vi.spyOn(api, 'commands').mockResolvedValue({ surface: 'web', commands: [] });
     vi.spyOn(api, 'models').mockResolvedValue({ models: [], current_command_key: null, default_command_key: null });
@@ -794,6 +795,7 @@ describe('008C reviewer follow-ups: delayed ack and stale-route fencing', () => 
   const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
   function sendMocks() {
+    vi.spyOn(api, 'chatSnapshot').mockRejectedValue(new ApiError(404, 'not_found', 'API endpoint not found.'));
     const chats = [chatRow('chat_A', 'Alpha'), chatRow('chat_B', 'Beta')];
     vi.spyOn(api, 'listChats').mockImplementation(async () => ({ chats }));
     vi.spyOn(api, 'commands').mockResolvedValue({ surface: 'web', commands: [] });
@@ -905,6 +907,7 @@ describe('008C reviewer follow-ups: delayed ack and stale-route fencing', () => 
     // Move to A through the drawer, send with the POST held, then take a
     // real browser Back to B: epoch is untouched, only the route target moves.
     await React.act(async () => (view.host.querySelector('[aria-label="Open history"]') as HTMLElement).click());
+    await vi.waitFor(() => expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeTruthy());
     const alpha = Array.from(document.querySelectorAll('.otis-nav__row')).find(row =>
       row.textContent?.includes('Alpha'),
     ) as HTMLElement;

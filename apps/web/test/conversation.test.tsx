@@ -6,7 +6,7 @@ import type { ChatMessage, PublicActivity, RunDetailResponse } from '@otis/contr
 import { Composer } from '../src/components/Composer.js';
 import { QuestionPanel } from '../src/components/QuestionPanel.js';
 import type { ClarificationSummary } from '@otis/contracts';
-import { Transcript, activityToSteps, stepsFromRun } from '../src/components/Transcript.js';
+import { Transcript, activityToSteps, stepsFromRun, splitStreamingMarkdownBlocks } from '../src/components/Transcript.js';
 import { HistoryNav } from '../src/components/HistoryNav.js';
 import { mergeActivity } from '../src/hooks/useActivityStream.js';
 import {
@@ -43,6 +43,10 @@ describe('Composer', () => {
     const models = [{ command_key: 'mimo-25', display_name: 'MiMo V2.5', provider: 'opencode_go', native_audio_supported: true, voice_available: false, available: true, is_current: true, is_default: true }];
     const view = await mount(<Composer running={false} queuedCount={0} commands={COMMANDS} models={models} onCommand={onCommand} onSend={onSend}/>);
     await fill(view.host.querySelector('textarea')!, '/model ');
+    await vi.waitFor(() => {
+      const opt = Array.from(view.host.querySelectorAll('[role="option"]')).find(item => item.textContent === 'MiMo V2.5');
+      expect(opt).toBeTruthy();
+    });
     expect(view.host.textContent).not.toContain('Text only');
     const option = Array.from(view.host.querySelectorAll('[role="option"]')).find(item => item.textContent === 'MiMo V2.5') as HTMLElement;
     await React.act(async () => option.click());
@@ -442,6 +446,19 @@ describe('Activity handling', () => {
     const run = { steps: [{ step_index: 0, tool_name: 'create_task', status: 'planned', action_id: null }], actions: [] } as unknown as RunDetailResponse;
     expect(stepsFromRun(run, [])[0]?.state).toBe('queued'); expect(stepsFromRun(run, [activity('start', 1, 'step_started', { step_index: 0 })])[0]?.state).toBe('running');
   });
+  it('overlays live step_started and step_finished activities for unhydrated step indexes', () => {
+    const run = { steps: [{ step_index: 0, tool_name: 'query', status: 'succeeded', action_id: null }], actions: [] } as unknown as RunDetailResponse;
+    const live = [
+      activity('s1', 2, 'step_started', { step_index: 1, tool_name: 'find_entities', target: 'Dan Bakery' }),
+      activity('s2', 3, 'step_started', { step_index: 2, tool_name: 'search_memory', target: 'pricing' }),
+      activity('s3', 4, 'step_finished', { step_index: 2, tool_name: 'search_memory', status: 'succeeded' }),
+    ];
+    const result = stepsFromRun(run, live);
+    expect(result).toHaveLength(3);
+    expect(result[0]?.state).toBe('succeeded');
+    expect(result[1]?.state).toBe('running');
+    expect(result[2]?.state).toBe('succeeded');
+  });
   it('folds transient preview frames by sequence and drops covered rounds', () => {
     const first = activity('p1', 0, 'text_preview', { text: 'Hello', round_index: 0, seq: 1 });
     const stale = activity('p0', 0, 'text_preview', { text: 'Hell', round_index: 0, seq: 1 });
@@ -477,8 +494,10 @@ describe('Activity handling', () => {
 describe('History navigation', () => {  it('uses a drawer on mobile with functional history and settings actions', async () => {
     const onSelect = vi.fn(); const onSettings = vi.fn();
     const view = await mount(<HistoryNav variant="drawer" open workspaceId="ws_1" workspaceName="Kerning" workspaces={[{ id: 'ws_1', name: 'Kerning' }]} ownChats={[{ id: 'chat_1', title: 'Bistro', author_user_id: 'usr_1' } as never]} teamChats={[]} activeChatId="chat_1" onSelectChat={onSelect} onNewChat={vi.fn()} onSwitchWorkspace={vi.fn()} onOpenSettings={onSettings} onClose={vi.fn()}/>);
-    // The Vaul drawer portals its dialog to the document body.
-    expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeTruthy();
+    // The Vaul drawer portals its dialog to the document body (lazy-loaded).
+    await vi.waitFor(() => {
+      expect(document.querySelector('div[role="dialog"][data-state="open"]')).toBeTruthy();
+    });
     await React.act(async () => Array.from(document.querySelectorAll('div[role="dialog"] button')).find(button => button.textContent === 'Bistro')!.click()); expect(onSelect).toHaveBeenCalledWith('chat_1');
     await React.act(async () => Array.from(document.querySelectorAll('div[role="dialog"] button')).find(button => button.textContent === 'Settings')!.click()); expect(onSettings).toHaveBeenCalledOnce(); await view.unmount();
   });
@@ -537,5 +556,48 @@ describe('Completion reconcile', () => {
     const filed = next.messages[1]!;
     expect(filed).toMatchObject({ id: 'msg_server_9', author_kind: 'member', run_id: 'run_9', sequence: 2 });
     expect(filed.client_message_id).toBe('client_9');
+  });
+});
+
+describe('splitStreamingMarkdownBlocks', () => {
+  it('keeps short single-paragraph text in activeTail', () => {
+    expect(splitStreamingMarkdownBlocks('Hello **world**')).toEqual({
+      stableBlocks: [],
+      activeTail: 'Hello **world**',
+    });
+  });
+
+  it('splits completed paragraphs from the streaming trailing block once above threshold', () => {
+    const p1 = 'First paragraph with plenty of detail to cross the incremental markdown splitting threshold. '.repeat(3).trim();
+    const md = `${p1}\n\nSecond paragraph still streaming`;
+    expect(splitStreamingMarkdownBlocks(md)).toEqual({
+      stableBlocks: [p1],
+      activeTail: 'Second paragraph still streaming',
+    });
+  });
+
+  it('keeps open fenced code blocks unsplit until closed', () => {
+    const intro = 'Intro paragraph explaining the TypeScript snippet below with extra context for readability. '.repeat(3).trim();
+    const open = `${intro}\n\n\`\`\`ts\nconst a = 1;\n\nconst b = 2;`;
+    expect(splitStreamingMarkdownBlocks(open)).toEqual({
+      stableBlocks: [intro],
+      activeTail: '```ts\nconst a = 1;\n\nconst b = 2;',
+    });
+
+    const fence = '```ts\nconst a = 1;\n\nconst b = 2;\n```';
+    const closed = `${intro}\n\n${fence}\n\nTrailing prose`;
+    expect(splitStreamingMarkdownBlocks(closed)).toEqual({
+      stableBlocks: [intro, fence],
+      activeTail: 'Trailing prose',
+    });
+  });
+
+  it('falls back to a single render when reference-link definitions are present', () => {
+    const p1 = 'First paragraph with enough length to otherwise split across blocks in the streaming renderer. '.repeat(3).trim();
+    const md = `${p1}\n\nSee [docs][ref].\n\n[ref]: https://example.com`;
+    expect(splitStreamingMarkdownBlocks(md)).toEqual({
+      stableBlocks: [],
+      activeTail: md,
+    });
   });
 });

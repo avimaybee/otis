@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Toaster, toast } from 'sonner';
-import Markdown from 'react-markdown';
 import type { ClarificationSummary, CommandDescriptor, ModelOption, TodayBriefItemDTO, VoiceMediaSummary } from '@otis/contracts';
 import { api, ApiError } from './api/client.js';
 import { createWorkerImageTransport, uploadImageFile } from './api/images.js';
@@ -16,24 +15,27 @@ import { useMediaQuery } from './hooks/useMediaQuery.js';
 import { useViewportComposer } from './hooks/useViewportComposer.js';
 import { Composer } from './components/Composer.js';
 import { ChatOverflow } from './components/ChatOverflow.js';
-import { DetailPane } from './components/DetailPane.js';
 import { HistoryNav } from './components/HistoryNav.js';
 import { QuestionPanel } from './components/QuestionPanel.js';
-import { SourcePane } from './components/SourcePane.js';
-import { SettingsPane } from './components/SettingsPane.js';
 import { Transcript } from './components/Transcript.js';
 import { CloseIcon, ComposeIcon, MenuIcon, SearchIcon } from './components/icons.js';
-import { UnifiedSearchDialog } from './components/UnifiedSearchDialog.js';
-import { EntityFilePane } from './components/EntityFile.js';
 import { Overlay } from './components/Overlay.js';
-import { WorkspaceShellDialogs } from './components/WorkspaceShellDialogs.js';
-import { TodayBriefDrawer } from './components/TodayBriefDrawer.js';
-import { SavedMemorySheet } from './components/SavedMemorySheet.js';
-import { FollowUps } from './components/FollowUps.js';
-import { WorkspaceHistorySearch } from './components/WorkspaceHistorySearch.js';
-import { WorkspaceSource } from './components/WorkspaceSource.js';
-import { DocumentPreviewDialog } from './components/DocumentPreviewDialog.js';
 import { Button } from './components/ui/button.js';
+
+const LazyMarkdown = lazy(() => import('react-markdown'));
+const DetailPane = lazy(() => import('./components/DetailPane.js').then((m) => ({ default: m.DetailPane })));
+const SourcePane = lazy(() => import('./components/SourcePane.js').then((m) => ({ default: m.SourcePane })));
+const WorkspaceShellDialogs = lazy(() => import('./components/WorkspaceShellDialogs.js').then((m) => ({ default: m.WorkspaceShellDialogs })));
+const WorkspaceSource = lazy(() => import('./components/WorkspaceSource.js').then((m) => ({ default: m.WorkspaceSource })));
+
+const SettingsPane = lazy(() => import('./components/SettingsPane.js').then((m) => ({ default: m.SettingsPane })));
+const UnifiedSearchDialog = lazy(() => import('./components/UnifiedSearchDialog.js').then((m) => ({ default: m.UnifiedSearchDialog })));
+const EntityFilePane = lazy(() => import('./components/EntityFile.js').then((m) => ({ default: m.EntityFilePane })));
+const TodayBriefDrawer = lazy(() => import('./components/TodayBriefDrawer.js').then((m) => ({ default: m.TodayBriefDrawer })));
+const SavedMemorySheet = lazy(() => import('./components/SavedMemorySheet.js').then((m) => ({ default: m.SavedMemorySheet })));
+const FollowUps = lazy(() => import('./components/FollowUps.js').then((m) => ({ default: m.FollowUps })));
+const WorkspaceHistorySearch = lazy(() => import('./components/WorkspaceHistorySearch.js').then((m) => ({ default: m.WorkspaceHistorySearch })));
+const DocumentPreviewDialog = lazy(() => import('./components/DocumentPreviewDialog.js').then((m) => ({ default: m.DocumentPreviewDialog })));
 import {
   awaitOutboxSettlement,
   claimDelivery,
@@ -580,6 +582,10 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
             break;
           case 'step_started':
           case 'step_finished':
+            // Live activities already render inside WorkingDisclosure via
+            // stepsFromRun; avoid firing GET /runs/:id on every tool event.
+            if (activity.run_id && !knownRun) refreshRun(workspaceId, readyChatId, activity.run_id);
+            break;
           case 'action_applied':
           case 'action_reverted':
           case 'run_started':
@@ -1540,7 +1546,9 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
             </Button>
           </header>
           <div className="otis-dialog-card__body text-sm">
-            <Markdown skipHtml disallowedElements={['img']}>{controlResult}</Markdown>
+            <Suspense fallback={<p className="text-sm text-muted-foreground">Loading…</p>}>
+              <LazyMarkdown skipHtml disallowedElements={['img']}>{controlResult}</LazyMarkdown>
+            </Suspense>
           </div>
           <footer className="otis-dialog-card__footer">
             <Button variant="outline" size="sm" type="button" onClick={() => setControlResult(null)}>Close</Button>
@@ -1548,27 +1556,32 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
         </div>
       </Overlay>
     )}
-    {sourceId && <SourcePane workspaceId={workspaceId} memoryId={sourceId} onClose={() => setSourceId(null)} onAccessLost={loseAccess} onOpenChat={(id, messageId) => navigate(workspaceId, id, false, messageId ?? null)}/>} {detailActionId && <DetailPane onAccessLost={loseAccess} workspaceId={workspaceId} chatId={readOnly ? '' : activeChatId ?? ''} actionId={detailActionId} onClose={() => setDetailActionId(null)} onUndone={() => { if (activeChatId) void resyncChat(activeChatId); }}/>} {settingsOpen && <SettingsPane onAccessLost={loseAccess} workspaceId={workspaceId} workspaceName={workspaceName} members={members} models={models} currentUserId={userId} currentUserRole={workspaces.find(w => w.id === workspaceId)?.role as ('owner' | 'member') | undefined ?? 'member'} onUpdated={() => setModelRevision(value => value + 1)} onClose={() => setSettingsOpen(false)} onSignOut={onSignOut} onWorkspaceRenamed={handleWorkspaceRenamed} onWorkspaceDeleted={handleWorkspaceDeleted} onWorkspaceCreated={handleWorkspaceCreated}/>}
-    <WorkspaceShellDialogs
-      renameTarget={renameTarget}
-      renameTitle={renameTitle}
-      renamingChat={renamingChat}
-      onRenameTitleChange={setRenameTitle}
-      onCloseRename={() => setRenameTarget(null)}
-      onConfirmRename={() => void handleConfirmRename()}
-      deleteTarget={deleteTarget}
-      deletingChat={deletingChat}
-      onCloseDelete={() => setDeleteTarget(null)}
-      onConfirmDelete={() => void handleConfirmDelete()}
-      createWorkspaceOpen={createWorkspaceOpen}
-      newWorkspaceName={newWorkspaceName}
-      creatingWs={creatingWs}
-      onNewWorkspaceNameChange={setNewWorkspaceName}
-      onCloseCreateWorkspace={() => setCreateWorkspaceOpen(false)}
-      onConfirmCreateWorkspace={() => void handleConfirmCreateWorkspace()}
-      shortcutsOpen={shortcutsOpen}
-      onCloseShortcuts={() => setShortcutsOpen(false)}
-    />
+    <Suspense fallback={null}>
+    {sourceId && <SourcePane workspaceId={workspaceId} memoryId={sourceId} onClose={() => setSourceId(null)} onAccessLost={loseAccess} onOpenChat={(id, messageId) => navigate(workspaceId, id, false, messageId ?? null)}/>}
+    {detailActionId && <DetailPane onAccessLost={loseAccess} workspaceId={workspaceId} chatId={readOnly ? '' : activeChatId ?? ''} actionId={detailActionId} onClose={() => setDetailActionId(null)} onUndone={() => { if (activeChatId) void resyncChat(activeChatId); }}/>}
+    {settingsOpen && <SettingsPane onAccessLost={loseAccess} workspaceId={workspaceId} workspaceName={workspaceName} members={members} models={models} currentUserId={userId} currentUserRole={workspaces.find(w => w.id === workspaceId)?.role as ('owner' | 'member') | undefined ?? 'member'} onUpdated={() => setModelRevision(value => value + 1)} onClose={() => setSettingsOpen(false)} onSignOut={onSignOut} onWorkspaceRenamed={handleWorkspaceRenamed} onWorkspaceDeleted={handleWorkspaceDeleted} onWorkspaceCreated={handleWorkspaceCreated}/>}
+    {(renameTarget || deleteTarget || createWorkspaceOpen || shortcutsOpen) && (
+      <WorkspaceShellDialogs
+        renameTarget={renameTarget}
+        renameTitle={renameTitle}
+        renamingChat={renamingChat}
+        onRenameTitleChange={setRenameTitle}
+        onCloseRename={() => setRenameTarget(null)}
+        onConfirmRename={() => void handleConfirmRename()}
+        deleteTarget={deleteTarget}
+        deletingChat={deletingChat}
+        onCloseDelete={() => setDeleteTarget(null)}
+        onConfirmDelete={() => void handleConfirmDelete()}
+        createWorkspaceOpen={createWorkspaceOpen}
+        newWorkspaceName={newWorkspaceName}
+        creatingWs={creatingWs}
+        onNewWorkspaceNameChange={setNewWorkspaceName}
+        onCloseCreateWorkspace={() => setCreateWorkspaceOpen(false)}
+        onConfirmCreateWorkspace={() => void handleConfirmCreateWorkspace()}
+        shortcutsOpen={shortcutsOpen}
+        onCloseShortcuts={() => setShortcutsOpen(false)}
+      />
+    )}
     {todayBrief && (
       <TodayBriefDrawer
         workspaceId={workspaceId}
@@ -1626,15 +1639,17 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
         members={members}
       />
     )}
-    <WorkspaceSource
-      workspaceId={workspaceId}
-      sourceId={workspaceSourceId}
-      onClose={() => setWorkspaceSourceId(null)}
-      onOpenChat={(id) => {
-        setWorkspaceSourceId(null);
-        navigate(workspaceId, id);
-      }}
-    />
+    {workspaceSourceId && (
+      <WorkspaceSource
+        workspaceId={workspaceId}
+        sourceId={workspaceSourceId}
+        onClose={() => setWorkspaceSourceId(null)}
+        onOpenChat={(id) => {
+          setWorkspaceSourceId(null);
+          navigate(workspaceId, id);
+        }}
+      />
+    )}
     {previewDocId && (
       <DocumentPreviewDialog
         workspaceId={workspaceId}
@@ -1643,35 +1658,37 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
         onClose={() => setPreviewDocId(null)}
       />
     )}
-    <UnifiedSearchDialog
-      open={isUnifiedSearchOpen}
-      onClose={() => setIsUnifiedSearchOpen(false)}
-      workspaceId={workspaceId}
-      onNewChat={() => navigate(workspaceId, null)}
-      onOpenRecords={onNavigateToRecords ? () => onNavigateToRecords(workspaceId) : undefined}
-      onRunToday={() => { void applyCommand('/today'); }}
-      onOpenFollowUps={() => setFollowUpsOpen(true)}
-      onOpenSavedMemory={() => setSavedMemoryOpen(true)}
-      onOpenHistorySearch={() => setHistorySearchOpen(true)}
-      onOpenSettings={() => setSettingsOpen(true)}
-      onOpenShortcuts={() => setShortcutsOpen(true)}
-      onSelectResult={(item) => {
-        setIsUnifiedSearchOpen(false);
-        if (item.category === 'chat') {
-          navigate(workspaceId, item.chatId || item.id, false, item.messageId ?? null);
-        } else if (item.category === 'entity') {
-          setClientDossierEntityId(item.id);
-        } else if (item.category === 'task' || item.category === 'note' || item.category === 'file' || item.category === 'quote') {
-          if (item.chatId) {
-            navigate(workspaceId, item.chatId, false, item.messageId ?? null);
-          } else if (item.entityId) {
-            setClientDossierEntityId(item.entityId);
-          } else if (onNavigateToRecords) {
-            onNavigateToRecords(workspaceId);
+    {isUnifiedSearchOpen && (
+      <UnifiedSearchDialog
+        open={isUnifiedSearchOpen}
+        onClose={() => setIsUnifiedSearchOpen(false)}
+        workspaceId={workspaceId}
+        onNewChat={() => navigate(workspaceId, null)}
+        onOpenRecords={onNavigateToRecords ? () => onNavigateToRecords(workspaceId) : undefined}
+        onRunToday={() => { void applyCommand('/today'); }}
+        onOpenFollowUps={() => setFollowUpsOpen(true)}
+        onOpenSavedMemory={() => setSavedMemoryOpen(true)}
+        onOpenHistorySearch={() => setHistorySearchOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onSelectResult={(item) => {
+          setIsUnifiedSearchOpen(false);
+          if (item.category === 'chat') {
+            navigate(workspaceId, item.chatId || item.id, false, item.messageId ?? null);
+          } else if (item.category === 'entity') {
+            setClientDossierEntityId(item.id);
+          } else if (item.category === 'task' || item.category === 'note' || item.category === 'file' || item.category === 'quote') {
+            if (item.chatId) {
+              navigate(workspaceId, item.chatId, false, item.messageId ?? null);
+            } else if (item.entityId) {
+              setClientDossierEntityId(item.entityId);
+            } else if (onNavigateToRecords) {
+              onNavigateToRecords(workspaceId);
+            }
           }
-        }
-      }}
-    />
+        }}
+      />
+    )}
     {clientDossierEntityId && (
       <Overlay label="Client dossier" className="otis-overlay--dialog otis-overlay--wide" onClose={() => setClientDossierEntityId(null)}>
         <div className="otis-dialog-card otis-dialog-card--wide flex flex-col">
@@ -1699,5 +1716,6 @@ export function ConversationScreen({ workspaceId, chat: routeChat, chatParamPres
         </div>
       </Overlay>
     )}
+    </Suspense>
   </div>;
 }

@@ -31,6 +31,7 @@ import {
   handleSetField,
   handleLogEvent,
   handleCreateTask,
+  handleUpdateTask,
   handleRecordDraft,
   handleRememberContext,
   handleForgetMemory,
@@ -423,8 +424,8 @@ describe('015A.1 changed-only projection persistence', () => {
         if (id !== targetId) expect(touched.has(id)).toBe(false);
       }
       // Full single-operation footprint is identical for 6 and 40 entities:
-      // 9 pre-batch reads + 7 batch statements.
-      expect(counter.totals.statements).toBe(17);
+      // 1 batched pre-read (2 SELECTs) + targeted hydration (2 SELECTs) + 8-statement commit batch = 12 statements.
+      expect(counter.totals.statements).toBe(12);
       measured[workspaceId] = { ...counter.totals };
     }
     // D1 metadata assertions (miniflare provides meta on run/all/batch;
@@ -432,16 +433,13 @@ describe('015A.1 changed-only projection persistence', () => {
     // out of the row totals by construction, never silently counted).
     expect(measured[WS_SMALL]!.metaSeen).toBeGreaterThan(0);
     expect(measured[WS_LARGE]!.metaSeen).toBeGreaterThan(0);
-    // Same 7-statement batch on both sizes: identical rows written, while
-    // rows read scale with unrelated records (state load is the remaining
-    // read cost, explicitly sequenced after this write bound).
-    expect(measured[WS_SMALL]).toMatchObject({ statements: 17, rowsRead: 36, rowsWritten: 24 });
-    expect(measured[WS_LARGE]!.statements).toBe(17);
-    expect(measured[WS_LARGE]!.rowsWritten).toBe(24);
-    // Reads scale with unrelated records (state load); writes do not.
-    // LARGE observed at 139 rows in this env; assert relationally so the
-    // regression tracks scaling, not one engine's accounting.
-    expect(measured[WS_LARGE]!.rowsRead).toBeGreaterThan(measured[WS_SMALL]!.rowsRead);
+    // Targeted hydration + batched pre-read: BOTH reads and writes are now
+    // O(1) independent of workspace size (no linear scan over unrelated records).
+    expect(measured[WS_SMALL]!.statements).toBe(12);
+    expect(measured[WS_LARGE]!.statements).toBe(12);
+    expect(measured[WS_LARGE]!.rowsWritten).toBe(measured[WS_SMALL]!.rowsWritten);
+    expect(measured[WS_LARGE]!.rowsRead).toBe(measured[WS_SMALL]!.rowsRead);
+    expect(measured[WS_SMALL]!.rowsRead).toBeLessThan(36);
   });
 
   it('identical values emit zero projection writes while the command still commits', async () => {
@@ -627,7 +625,7 @@ describe('015A.1 changed-only projection persistence', () => {
     }
   });
 
-  it('idempotent replay performs one receipt read and zero writes', async () => {
+  it('idempotent replay performs one batched pre-read and zero writes', async () => {
     const actionId = crypto.randomUUID();
     const ctx = await fpContext(WS_SMALL, actionId);
     const targetId = smallIds[4]!;
@@ -648,7 +646,8 @@ describe('015A.1 changed-only projection persistence', () => {
       handleRenameEntity,
     );
     expect(second.status).toBe('already_applied');
-    expect(counter.totals.statements).toBe(1);
+    // Batched pre-read: action_receipts + workspaces in one D1 roundtrip (2 SELECTs, 0 writes).
+    expect(counter.totals.statements).toBe(2);
     expect(counter.statements.filter((s) => s.verb !== 'SELECT')).toHaveLength(0);
   });
 
@@ -808,6 +807,80 @@ describe('015A.1 changed-only projection persistence', () => {
         ),
       );
     expect(normalize(rebuilt)).toBe(normalize(live));
+  });
+
+  it('targeted O(1) hydration keeps rowsRead constant for task, draft, and memory commands', async () => {
+    const measurePair = async (
+      name: string,
+      handler: AnyCommandHandler,
+      argsFor: (ws: string) => Promise<Record<string, unknown>> | Record<string, unknown>,
+      allowSharedFtsShrink = false,
+    ) => {
+      const results: Record<string, { rowsRead: number; statements: number }> = {};
+      for (const ws of [WS_SMALL, WS_LARGE]) {
+        const args = await argsFor(ws);
+        const counter = countDb(env.DB);
+        const res = await executeLedgerCommand(counter.db, await fpContext(ws), name, args, handler);
+        expect(res.status).toBe('applied');
+        results[ws] = { rowsRead: counter.totals.rowsRead, statements: counter.totals.statements };
+      }
+      if (allowSharedFtsShrink) {
+        // forget_memory deletes from the shared FTS5 table (entry_id is UNINDEXED),
+        // so after WS_SMALL drops 1 row WS_LARGE reads strictly fewer rows — never
+        // scaling with WS_LARGE's 40 unrelated entities.
+        expect(results[WS_LARGE]!.rowsRead, name).toBeLessThanOrEqual(results[WS_SMALL]!.rowsRead);
+      } else {
+        expect(results[WS_LARGE]!.rowsRead, name).toBe(results[WS_SMALL]!.rowsRead);
+      }
+      expect(results[WS_LARGE]!.statements, name).toBe(results[WS_SMALL]!.statements);
+    };
+
+    const createdTaskIds: Record<string, string> = {};
+    await measurePair('create_task', handleCreateTask, () => ({
+      title: 'O1 targeted task',
+      explicit_no_deadline: true,
+    }));
+    for (const ws of [WS_SMALL, WS_LARGE]) {
+      const row = await env.DB
+        .prepare("SELECT id FROM tasks WHERE workspace_id = ? AND title = 'O1 targeted task' LIMIT 1")
+        .bind(ws)
+        .first<{ id: string }>();
+      createdTaskIds[ws] = row!.id;
+    }
+
+    await measurePair('update_task', handleUpdateTask, (ws) => ({
+      task_id: createdTaskIds[ws]!,
+      status: 'done',
+    }));
+
+    await measurePair('record_draft', handleRecordDraft, () => ({
+      channel: 'other',
+      content_text: 'O1 targeted draft body',
+    }));
+
+    const createdMemIds: Record<string, string> = {};
+    await measurePair('remember_context', handleRememberContext, () => ({
+      scope: 'workspace',
+      category: 'workflow_context',
+      content: 'O1 targeted memory fact',
+    }));
+    for (const ws of [WS_SMALL, WS_LARGE]) {
+      const row = await env.DB
+        .prepare("SELECT id FROM memory_entries WHERE workspace_id = ? AND content = 'O1 targeted memory fact' LIMIT 1")
+        .bind(ws)
+        .first<{ id: string }>();
+      createdMemIds[ws] = row!.id;
+    }
+
+    await measurePair(
+      'forget_memory',
+      handleForgetMemory,
+      (ws) => ({
+        memory_id: createdMemIds[ws]!,
+        rationale: 'O1 targeted forget probe',
+      }),
+      true,
+    );
   });
 });
 

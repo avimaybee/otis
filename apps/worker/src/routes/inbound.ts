@@ -74,9 +74,11 @@ export async function handleTelegramWebhook(
       storage: env.STORAGE,
       fileTransport: env.ENVIRONMENT === 'test' ? undefined : fetch,
       platformKeys: extractPlatformKeys(env),
+      waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
+      dispatchQueue: env.DISPATCH_QUEUE,
     });
 
-    // Ensure native Telegram commands (/new, /undo, /model, etc.) and Menu button are registered
+    // Ensure native Telegram commands (/today, /new, /undo, /model, etc.) and Menu button are registered
     if (!telegramCommandsSynced && env.TELEGRAM_BOT_TOKEN && env.ENVIRONMENT !== 'test') {
       const syncTask = setTelegramCommands(env.TELEGRAM_BOT_TOKEN).then((res) => {
         if (res.ok) telegramCommandsSynced = true;
@@ -85,79 +87,98 @@ export async function handleTelegramWebhook(
       else void syncTask;
     }
 
-    // Voice acceptance creates a durable transcription intent; run a bounded
-    // best-effort pass so Telegram notes also land without waiting for cron.
-    if (result.status === 'accepted' && result.workspace_id && env.STORAGE && env.ENVIRONMENT !== 'test') {
+    const incomingMsg = (body as { message?: { voice?: unknown; audio?: unknown; chat?: { id?: number | string } } })?.message;
+    const isVoiceUpdate = Boolean(incomingMsg?.voice || incomingMsg?.audio);
+
+    // Only run transcription pass and voice typing heartbeat for actual voice/audio updates.
+    if (isVoiceUpdate && result.status === 'accepted' && result.workspace_id && env.STORAGE && env.ENVIRONMENT !== 'test') {
       const pass = processTranscriptionJobs(env.DB, env.STORAGE, {
         workspaceId: result.workspace_id,
         ...(env.CREDENTIALS_KEY ? { wrappingKeyMaterial: env.CREDENTIALS_KEY } : {}),
         ...(env.GROQ_API_KEY ? { platformApiKey: env.GROQ_API_KEY } : {}),
         limit: 2,
       }).then(async (outcome) => {
-        // Once transcription completes, immediately wake dispatch and delivery
-        // so the deferred voice run does not sleep waiting for cron.
         if (outcome && outcome.ready.length > 0) {
           publishDispatchHint(ctx, env, result.workspace_id!);
-          publishTelegramDeliveryHint(ctx, env, result.workspace_id!);
         }
-        // A deferred retry with no wake behind it would sleep until the cron
-        // sweep: anchor the follow-up to the job's own durable due instant.
         if (outcome && outcome.deferred > 0) {
           await scheduleNextTranscriptionWake({ db: env.DB, queue: env.DISPATCH_QUEUE }, result.workspace_id!);
         }
       }).catch(() => undefined);
       if (ctx) ctx.waitUntil(pass);
       else void pass;
-      // Transcription precedes dispatch and can outlast one typing lifetime:
-      // refresh while the bounded pass runs (capped), then let the dispatch
-      // heartbeat take over. Best-effort; never fails acceptance.
-      if (ctx && env.TELEGRAM_BOT_TOKEN) {
-        const voiceChatId = (body as { message?: { chat?: { id?: number | string } } })?.message?.chat?.id;
-        if (voiceChatId) {
-          const voiceToken = env.TELEGRAM_BOT_TOKEN;
-          let voicePings = 0;
-          const voiceTimer = setInterval(() => {
-            voicePings += 1;
-            if (voicePings > 7) {
-              clearInterval(voiceTimer);
-              return;
-            }
-            void sendTelegramChatAction(voiceToken, voiceChatId, 'typing', fetch).catch(() => undefined);
-          }, 4000);
-          void pass.then(
-            () => clearInterval(voiceTimer),
-            () => clearInterval(voiceTimer),
-          );
-        }
-      }
-    }
-    // Show Telegram native typing indicator so user sees the bot working immediately
-    if (result.status === 'accepted' && env.TELEGRAM_BOT_TOKEN) {
-      const tgChatId = (body as { message?: { chat?: { id?: number | string } } })?.message?.chat?.id;
-      if (tgChatId && ctx) {
-        ctx.waitUntil(
-          sendTelegramChatAction(
-            env.TELEGRAM_BOT_TOKEN,
-            tgChatId,
-            'typing',
-            env.ENVIRONMENT === 'test' ? undefined : fetch,
-          ).catch(() => undefined),
+
+      if (ctx && env.TELEGRAM_BOT_TOKEN && incomingMsg?.chat?.id) {
+        const voiceToken = env.TELEGRAM_BOT_TOKEN;
+        const voiceChatId = incomingMsg.chat.id;
+        let voicePings = 0;
+        const voiceTimer = setInterval(() => {
+          voicePings += 1;
+          if (voicePings > 7) {
+            clearInterval(voiceTimer);
+            return;
+          }
+          void sendTelegramChatAction(voiceToken, voiceChatId, 'typing', fetch).catch(() => undefined);
+        }, 4000);
+        void pass.then(
+          () => clearInterval(voiceTimer),
+          () => clearInterval(voiceTimer),
         );
       }
     }
-    // The work is already durable; hints are never load-bearing. A lost hint
-    // is covered by the cron sweep, and delivery claims are idempotent.
+
+    // Show Telegram native typing indicator immediately for new agent turns.
+    if (result.status === 'accepted' && result.run_id && env.TELEGRAM_BOT_TOKEN && incomingMsg?.chat?.id && ctx) {
+      ctx.waitUntil(
+        sendTelegramChatAction(
+          env.TELEGRAM_BOT_TOKEN,
+          incomingMsg.chat.id,
+          'typing',
+          env.ENVIRONMENT === 'test' ? undefined : fetch,
+        ).catch(() => undefined),
+      );
+    }
+
+    // Deduplicated post-acceptance wakes:
+    // - Agent runs wake the WorkspaceActor directly (the actor delivers Telegram on completion).
+    // - Immediate outbox replies (commands, callbacks without run_id, admin, confirmations) deliver inline via waitUntil.
     if (result.status === 'accepted' && result.run_id && result.workspace_id) {
       publishDispatchHint(ctx, env, result.workspace_id);
-    }
-    publishTelegramDeliveryHint(ctx, env, result.workspace_id);
-    if (result.status === 'accepted' && result.workspace_id && env.TELEGRAM_BOT_TOKEN && ctx && env.ENVIRONMENT !== 'test') {
-      ctx.waitUntil(
-        deliverTelegramOutbox(env.DB, env, {
+      if (env.ENVIRONMENT === 'test') {
+        publishTelegramDeliveryHint(ctx, env, result.workspace_id);
+      }
+    } else if (
+      result.workspace_id &&
+      (result.status === 'accepted' || result.status === 'linked' || result.status === 'unsupported' || result.status === 'confirmation_required')
+    ) {
+      if (env.TELEGRAM_BOT_TOKEN && ctx && env.ENVIRONMENT !== 'test') {
+        const deliveryTask = deliverTelegramOutbox(env.DB, env, {
           workspaceId: result.workspace_id,
           limit: 5,
-        }).catch(() => undefined),
-      );
+        })
+          .then((summary) => {
+            if (summary.continuation_delay_seconds !== null) {
+              if (env.DISPATCH_QUEUE) {
+                return env.DISPATCH_QUEUE
+                  .send(
+                    { kind: 'telegram_delivery', workspace_id: result.workspace_id! },
+                    { delaySeconds: summary.continuation_delay_seconds },
+                  )
+                  .catch(() => publishTelegramDeliveryHint(ctx, env, result.workspace_id!));
+              }
+              publishTelegramDeliveryHint(ctx, env, result.workspace_id!);
+            }
+            return undefined;
+          })
+          .catch(() => {
+            publishTelegramDeliveryHint(ctx, env, result.workspace_id!);
+          });
+        ctx.waitUntil(deliveryTask);
+      } else {
+        publishTelegramDeliveryHint(ctx, env, result.workspace_id);
+      }
+    } else if (result.workspace_id) {
+      publishTelegramDeliveryHint(ctx, env, result.workspace_id);
     }
     return jsonSuccess(result, 200, { 'x-request-id': requestId });
   } catch (err) {

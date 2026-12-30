@@ -89,7 +89,7 @@ export async function readEntityFile(
     interaction_id?: string;
   } = {},
 ): Promise<EntityFile | EntityFileSectionResponse> {
-  const limit = options.limit ?? 20;
+  const limit = options.limit ?? (options.section ? 20 : 8);
   if (!Number.isInteger(limit) || limit < 1 || limit > 50 || (options.cursor && !options.section))
     throw new FileReadError('invalid_cursor', 'Choose a section and a page size from 1 to 50.');
   const order = options.order ?? 'occurred';

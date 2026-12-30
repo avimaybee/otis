@@ -70,7 +70,9 @@ describe('Signed-out entry', () => {
     const container = viewport(360);
     const app = await render(container);
 
-    expect(container.textContent).toContain('Sign in to Otis');
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('Sign in to Otis');
+    });
     const buttons = Array.from(container.querySelectorAll('button'));
     const google = buttons.filter((button) => button.textContent?.includes('Google'));
     expect(google).toHaveLength(1);

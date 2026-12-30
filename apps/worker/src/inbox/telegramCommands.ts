@@ -29,8 +29,10 @@ import {
 import { parseCommandText } from '@otis/commands';
 import type { TelegramReplyMarkup } from '@otis/channels';
 import { executeCommand } from '../routes/commands.js';
-import type { PlatformKeys } from '../providers/service.js';
-import { getChat } from './repository.js';
+import { listAvailableModels, PRODUCTION_REGISTRY } from '@otis/agent';
+import { DEFAULT_CHAT_MODEL } from '@otis/contracts';
+import { workspaceCredentialStatuses, type PlatformKeys } from '../providers/service.js';
+import { createChat, getChat } from './repository.js';
 import { buildTelegramDeliveryStatements } from './telegramDelivery.js';
 
 export interface TelegramCommandInput {
@@ -263,6 +265,7 @@ export async function executeTelegramCommand(
 
   let reply = outcome.kind === 'reply' ? outcome.text : '';
   let selectedWorkspaceId: string | null = null;
+  let activeChatId = input.chatId!;
   const modelUpdates: Array<{ modelOverride: string | null }> = [];
   const thinkingUpdates: Array<{ thinkingOverride: { model_key: string; choice_id: string } | null }> = [];
   let undoEffect: { actionId: string | null; mode: 'from_here' | 'single' } | null = null;
@@ -286,6 +289,17 @@ export async function executeTelegramCommand(
       // Composed below into one ledger command so the business undo and the
       // Telegram source/reply/delivery commit or roll back together.
       undoEffect = { actionId: effect.actionId, mode: effect.mode };
+    } else if (effect.type === 'start_new_chat') {
+      const newChat = await createChat(db, {
+        workspaceId,
+        authorUserId: input.userId,
+        title: 'Telegram',
+      });
+      activeChatId = newChat.id;
+      await db
+        .prepare(`UPDATE telegram_users SET active_chat_id = ?, updated_at = ? WHERE telegram_user_id = ?`)
+        .bind(activeChatId, now, input.telegramUserId)
+        .run();
     }
   }
 
@@ -296,7 +310,7 @@ export async function executeTelegramCommand(
   });
   const baseStatements: D1PreparedStatement[] = [
     db.prepare(`INSERT INTO acceptance_guards (id, guard_ok) VALUES (?, (SELECT 1 FROM workspace_users wu JOIN chats c ON c.id = ? AND c.workspace_id = wu.workspace_id AND c.author_user_id = wu.user_id WHERE wu.workspace_id = ? AND wu.user_id = ?)) ON CONFLICT(id) DO UPDATE SET guard_ok = excluded.guard_ok`).bind(
-      `guard_tg_cmd_${workspaceId}`, input.chatId, workspaceId, input.userId,
+      `guard_tg_cmd_${workspaceId}`, activeChatId, workspaceId, input.userId,
     ),
     db
       .prepare(
@@ -305,7 +319,7 @@ export async function executeTelegramCommand(
       )
       .bind(
         input.sourceMessageId, workspaceId, input.userId, input.externalId, fingerprint, rawEnvelope,
-        input.chatId, now, now,
+        activeChatId, now, now,
       ),
     db
       .prepare(
@@ -313,29 +327,29 @@ export async function executeTelegramCommand(
          VALUES (?, ?, ?, ?, 'command', 'succeeded', ?, ?)
          ON CONFLICT(id) DO NOTHING`,
       )
-      .bind(commandRunId, workspaceId, input.chatId, input.sourceMessageId, now, now),
+      .bind(commandRunId, workspaceId, activeChatId, input.sourceMessageId, now, now),
     db
       .prepare(
         `INSERT INTO chat_messages (id, workspace_id, chat_id, author_user_id, author_kind, channel, inbound_message_id, client_message_id, content_text, media_id, run_id, sequence, created_at, updated_at)
          SELECT ?, ?, ?, ?, 'member', 'telegram', ?, ?, ?, NULL, ?, COALESCE(MAX(sequence), 0) + 1, ?, ? FROM chat_messages WHERE chat_id = ?`,
       )
       .bind(
-        `msg_${crypto.randomUUID()}`, workspaceId, input.chatId, input.userId, input.sourceMessageId,
-        input.externalId, input.text, commandRunId, now, now, input.chatId,
+        `msg_${crypto.randomUUID()}`, workspaceId, activeChatId, input.userId, input.sourceMessageId,
+        input.externalId, input.text, commandRunId, now, now, activeChatId,
       ),
     db
       .prepare(`UPDATE chats SET activity_cursor = activity_cursor + 1, last_activity_at = ?, updated_at = ? WHERE id = ?`)
-      .bind(now, now, input.chatId),
+      .bind(now, now, activeChatId),
   ];
   for (const update of modelUpdates) {
     baseStatements.push(
-      db.prepare(`UPDATE chats SET model_override = ?, updated_at = ? WHERE id = ?`).bind(update.modelOverride, now, input.chatId),
+      db.prepare(`UPDATE chats SET model_override = ?, updated_at = ? WHERE id = ?`).bind(update.modelOverride, now, activeChatId),
     );
   }
   for (const update of thinkingUpdates) {
     baseStatements.push(
       db.prepare(`UPDATE chats SET thinking_override_json = ?, updated_at = ? WHERE id = ?`).bind(
-        update.thinkingOverride ? JSON.stringify(update.thinkingOverride) : null, now, input.chatId,
+        update.thinkingOverride ? JSON.stringify(update.thinkingOverride) : null, now, activeChatId,
       ),
     );
   }
@@ -354,7 +368,7 @@ export async function executeTelegramCommand(
     buildTelegramDeliveryStatements(db, {
       workspaceId,
       userId: input.userId,
-      chatId: input.chatId!,
+      chatId: activeChatId,
       sourceMessageId: input.sourceMessageId,
       runId: commandRunId,
       kind: 'command',
@@ -379,8 +393,8 @@ export async function executeTelegramCommand(
            SELECT ?, ?, ?, ?, activity_cursor, 'answer_saved', ?, ? FROM chats WHERE id = ?`,
         )
         .bind(
-          `act_${crypto.randomUUID()}`, workspaceId, input.chatId, commandRunId,
-          JSON.stringify({ reply: replyText, selected_workspace_id: selectedWorkspaceId }), now, input.chatId,
+          `act_${crypto.randomUUID()}`, workspaceId, activeChatId, commandRunId,
+          JSON.stringify({ reply: replyText, selected_workspace_id: selectedWorkspaceId }), now, activeChatId,
         ),
     );
   };
@@ -400,7 +414,7 @@ export async function executeTelegramCommand(
         raced &&
         raced['workspace_id'] === workspaceId &&
         raced['user_id'] === input.userId &&
-        raced['chat_id'] === input.chatId &&
+        raced['chat_id'] === activeChatId &&
         raced['payload_fingerprint'] === fingerprint
       ) {
         let storedReply = '';
@@ -419,17 +433,13 @@ export async function executeTelegramCommand(
     const prepared = await prepareTelegramUndo(db, {
       workspaceId,
       userId: input.userId,
-      chatId: input.chatId!,
+      chatId: activeChatId,
       clientOperationId: input.clientOperationId,
       actionId: undoEffect.actionId,
       mode: undoEffect.mode,
     });
     if (prepared.kind === 'commit') {
       const membershipRevision = await readMembershipRevision(db, workspaceId);
-      // The callback pushes the undo reply bubble/activity/delivery into the
-      // same extra-statement array the ledger command commits, after the
-      // base source/run statements. A true-tail failure rolls back the
-      // ledger events, source receipt, command run, reply and delivery.
       const composed: D1PreparedStatement[] = [...baseStatements];
       let undoReply = '';
       const result = await executeLedgerCommand(
@@ -443,7 +453,7 @@ export async function executeTelegramCommand(
           request_id: input.requestId,
           source_channel: 'telegram' as const,
           source_message_id: input.sourceMessageId,
-          chat_id: input.chatId!,
+          chat_id: activeChatId,
         },
         'undo',
         {
@@ -462,19 +472,19 @@ export async function executeTelegramCommand(
                  SELECT ?, ?, ?, ?, activity_cursor, 'action_reverted', ?, ? FROM chats WHERE id = ?`,
               )
               .bind(
-                `act_${crypto.randomUUID()}`, workspaceId, input.chatId, commandRunId,
-                JSON.stringify({ action_id: prepared.targetActionId, mode: undoEffect.mode, requested_by_user_id: input.userId }), now, input.chatId,
+                `act_${crypto.randomUUID()}`, workspaceId, activeChatId, commandRunId,
+                JSON.stringify({ action_id: prepared.targetActionId, mode: undoEffect.mode, requested_by_user_id: input.userId }), now, activeChatId,
               ),
-            db.prepare(`INSERT INTO chat_messages (id, workspace_id, chat_id, author_kind, channel, content_text, run_id, sequence, created_at, updated_at) SELECT ?, ?, ?, 'system', 'system', ?, ?, COALESCE(MAX(sequence), 0) + 1, ?, ? FROM chat_messages WHERE chat_id = ?`).bind(`msg_${crypto.randomUUID()}`, workspaceId, input.chatId, undoReply, commandRunId, now, now, input.chatId),
-            db.prepare(`UPDATE chats SET activity_cursor = activity_cursor + 1 WHERE id = ?`).bind(input.chatId),
+            db.prepare(`INSERT INTO chat_messages (id, workspace_id, chat_id, author_kind, channel, content_text, run_id, sequence, created_at, updated_at) SELECT ?, ?, ?, 'system', 'system', ?, ?, COALESCE(MAX(sequence), 0) + 1, ?, ? FROM chat_messages WHERE chat_id = ?`).bind(`msg_${crypto.randomUUID()}`, workspaceId, activeChatId, undoReply, commandRunId, now, now, activeChatId),
+            db.prepare(`UPDATE chats SET activity_cursor = activity_cursor + 1 WHERE id = ?`).bind(activeChatId),
             db
               .prepare(
                 `INSERT INTO run_activity (id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at)
                  SELECT ?, ?, ?, ?, activity_cursor, 'answer_saved', ?, ? FROM chats WHERE id = ?`,
               )
               .bind(
-                `act_${crypto.randomUUID()}`, workspaceId, input.chatId, commandRunId,
-                JSON.stringify({ reply: undoReply, selected_workspace_id: null }), now, input.chatId,
+                `act_${crypto.randomUUID()}`, workspaceId, activeChatId, commandRunId,
+                JSON.stringify({ reply: undoReply, selected_workspace_id: null }), now, activeChatId,
               ),
             ...deliveryStatements(undoReply),
           );
@@ -494,17 +504,100 @@ export async function executeTelegramCommand(
     }
   }
 
-  const commandReplyMarkup: TelegramReplyMarkup | undefined =
-    parsed.kind === 'command' && (parsed.name === 'sheet' || parsed.name === 'export')
-      ? {
-          inline_keyboard: [
-            [
-              { text: '📊 Download Excel (.xlsx)', callback_data: 'cb:export:xlsx' },
-              { text: '📦 Download JSON', callback_data: 'cb:export:json' },
-            ],
+  const buildInlineMarkup = async (): Promise<TelegramReplyMarkup | undefined> => {
+    if (parsed.kind !== 'command') return undefined;
+    if (parsed.name === 'sheet' || parsed.name === 'export') {
+      return {
+        inline_keyboard: [
+          [
+            { text: '📊 Download Excel (.xlsx)', callback_data: 'cb:export:xlsx' },
+            { text: '📦 Download JSON', callback_data: 'cb:export:json' },
           ],
-        }
-      : undefined;
+        ],
+      };
+    }
+    if (parsed.name === 'model' && parsed.args.length === 0) {
+      const [statuses, settings] = await Promise.all([
+        workspaceCredentialStatuses(db, workspaceId, input.platformKeys),
+        db.prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`).bind(workspaceId).first<{ default_model: string | null }>(),
+      ]);
+      const usable = listAvailableModels(PRODUCTION_REGISTRY, statuses);
+      if (usable.length === 0) return undefined;
+      const defaultKey = settings?.default_model ?? DEFAULT_CHAT_MODEL;
+      const currentKey = chat.model_override ?? defaultKey;
+      const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+      for (let i = 0; i < usable.length; i += 2) {
+        rows.push(
+          usable.slice(i, i + 2).map((entry) => ({
+            text: `${entry.commandKey === currentKey ? '✓ ' : ''}${entry.displayName}`.slice(0, 32),
+            callback_data: `cb:model:${entry.commandKey}`,
+          })),
+        );
+      }
+      if (chat.model_override) {
+        rows.push([{ text: 'Workspace default', callback_data: 'cb:model:default' }]);
+      }
+      return { inline_keyboard: rows };
+    }
+    if (parsed.name === 'thinking' && parsed.args.length === 0) {
+      const settings = await db.prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`).bind(workspaceId).first<{ default_model: string | null }>();
+      const effectiveKey = chat.model_override ?? settings?.default_model ?? DEFAULT_CHAT_MODEL;
+      const entry = PRODUCTION_REGISTRY.entries.find((e) => e.commandKey === effectiveKey);
+      if (!entry?.thinking || entry.thinking.state !== 'supported' || entry.thinking.choices.length === 0) {
+        return undefined;
+      }
+      const activeChoiceId =
+        chat.thinking_override?.model_key === entry.commandKey
+          ? chat.thinking_override.choice_id
+          : entry.thinking.defaultChoiceId ?? 'default';
+      const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+      const buttons = entry.thinking.choices.map((choice) => ({
+        text: `${choice.id === activeChoiceId ? '✓ ' : ''}${choice.label}`.slice(0, 28),
+        callback_data: `cb:thinking:${choice.id}`,
+      }));
+      for (let i = 0; i < buttons.length; i += 2) {
+        rows.push(buttons.slice(i, i + 2));
+      }
+      rows.push([{ text: 'Provider default', callback_data: 'cb:thinking:default' }]);
+      return { inline_keyboard: rows };
+    }
+    if (parsed.name === 'workspace' && parsed.args.length === 0) {
+      const rows = (
+        await db
+          .prepare(
+            `SELECT w.id, w.name FROM workspaces w
+             JOIN workspace_users wu ON wu.workspace_id = w.id
+             WHERE wu.user_id = ? ORDER BY w.name ASC LIMIT 12`,
+          )
+          .bind(input.userId)
+          .all<{ id: string; name: string }>()
+      ).results ?? [];
+      if (rows.length < 2) return undefined;
+      return {
+        inline_keyboard: rows.map((row) => [
+          {
+            text: `${row.id === workspaceId ? '✓ ' : ''}${row.name}`.slice(0, 32),
+            callback_data: `cb:workspace:${row.id}`,
+          },
+        ]),
+      };
+    }
+    if (parsed.name === 'today' && outcome.kind === 'reply' && outcome.briefItems && outcome.briefItems.length > 0) {
+      const taskButtons = outcome.briefItems
+        .filter((item): item is typeof item & { task_id: string } => Boolean(item.task_id))
+        .slice(0, 5)
+        .map((item) => [
+          { text: `✓ Done #${item.position}`, callback_data: `cb:task:done:${item.task_id}` },
+          { text: `⏰ +1d #${item.position}`, callback_data: `cb:task:snooze:${item.task_id}` },
+        ]);
+      if (taskButtons.length > 0) {
+        return { inline_keyboard: taskButtons };
+      }
+    }
+    return undefined;
+  };
+
+  const commandReplyMarkup = await buildInlineMarkup();
 
   const finalStatements = [...baseStatements];
   appendReplyActivity(finalStatements, reply);

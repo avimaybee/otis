@@ -29,6 +29,7 @@ import {
 } from './steps.js';
 import { resumePendingClarification, STATUS_CONFIRM_WORDS, STATUS_DECLINE_WORDS } from '@otis/ledger';
 import { sha256 } from '@otis/identity';
+import type { TelegramReplyMarkup } from '@otis/channels';
 import { buildTelegramDeliveryInserts } from '../inbox/telegramDelivery.js';
 
 export type ActorErrorCode =
@@ -366,61 +367,6 @@ function isGuardFailure(err: unknown): boolean {
   return s.includes('SQLITE_CONSTRAINT') || s.includes('guard_ok') || s.includes('PRIMARY KEY');
 }
 
-async function resolveRunActor(db: D1Database, run: LoadedRun): Promise<string | null> {
-  if (run.source_message_id) {
-    const row = await db
-      .prepare(`SELECT user_id FROM messages_in WHERE id = ?`)
-      .bind(run.source_message_id)
-      .first<{ user_id: string | null }>();
-    return row?.user_id ?? null;
-  }
-  return null;
-}
-
-async function loadSourceText(db: D1Database, run: LoadedRun): Promise<{
-  text: string;
-  channel: string;
-  sourceTrust?: 'member' | 'forwarded_client' | 'memory';
-  recordsContext?: RecordsContext;
-}> {
-  if (!run.source_message_id) return { text: '', channel: 'system', sourceTrust: 'member' };
-  const row = await db
-    .prepare(
-      `SELECT content_text, channel, author_kind FROM chat_messages
-       WHERE run_id = ? ORDER BY sequence ASC LIMIT 1`,
-    )
-    .bind(run.id)
-    .first<Record<string, unknown>>();
-  if (!row) return { text: '', channel: 'web', sourceTrust: 'member' };
-  const authorKind = row['author_kind'];
-  const sourceTrust: 'member' | 'forwarded_client' | 'memory' = authorKind === 'member' ? 'member' : 'forwarded_client';
-  // The records target froze at acceptance inside messages_in.raw_payload.
-  // An unreadable target degrades to no context, never to a guessed one.
-  let recordsContext: RecordsContext | undefined;
-  try {
-    const inbound = await db
-      .prepare(`SELECT raw_payload FROM messages_in WHERE id = ?`)
-      .bind(run.source_message_id)
-      .first<{ raw_payload: string | null }>();
-    if (inbound?.raw_payload) {
-      const canonical = JSON.parse(inbound.raw_payload) as { records_context?: unknown };
-      if (typeof canonical.records_context === 'string') {
-        const parsed: unknown = JSON.parse(canonical.records_context);
-        const check = validateRecordsContext(parsed);
-        if (check.valid) recordsContext = parsed as RecordsContext;
-      }
-    }
-  } catch {
-    recordsContext = undefined;
-  }
-  return {
-    text: String(row['content_text'] ?? ''),
-    channel: String(row['channel'] ?? 'web'),
-    sourceTrust,
-    ...(recordsContext ? { recordsContext } : {}),
-  };
-}
-
 /**
  * Pins a queued run to an attempt: conditional transition plus fence stamp.
  * The pin is atomic with step adoption and inbox marking, and it verifies
@@ -546,6 +492,7 @@ async function telegramDeliveryStatements(
     key: string;
     text: string;
     clarificationId?: string | null;
+    replyMarkup?: TelegramReplyMarkup | null;
   },
 ): Promise<D1PreparedStatement[]> {
   if (!params.run.source_message_id || !params.text) return [];
@@ -564,7 +511,66 @@ async function telegramDeliveryStatements(
     key: params.key,
     text: params.text,
     clarificationId: params.clarificationId ?? null,
+    replyMarkup: params.replyMarkup ?? null,
   });
+}
+
+/** Builds optional contextual action buttons for a completed Telegram run. */
+async function buildFinalReplyMarkup(
+  db: D1Database,
+  workspaceId: string,
+  runId: string,
+): Promise<TelegramReplyMarkup | null> {
+  const rows: Array<Array<{ text: string; callback_data?: string; url?: string }>> = [];
+  const [undoCountRow, draftRows] = await db.batch([
+    db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM action_receipts
+         WHERE workspace_id = ? AND run_id = ? AND result_status = 'applied' AND command_name <> 'undo'`,
+      )
+      .bind(workspaceId, runId),
+    db
+      .prepare(
+        `SELECT d.id, d.channel, d.recipient_address, d.content_text, d.status
+         FROM action_receipts ar
+         JOIN draft_projections d ON d.workspace_id = ar.workspace_id
+           AND (d.id = json_extract(ar.result_json, '$.data.draft_id')
+             OR d.id = json_extract(ar.result_json, '$.affected_resource_ids[0]'))
+         WHERE ar.workspace_id = ? AND ar.run_id = ? AND ar.result_status = 'applied'
+           AND ar.command_name IN ('record_draft', 'draft_message', 'update_draft')
+           AND d.status <> 'member_confirmed_sent'
+         LIMIT 3`,
+      )
+      .bind(workspaceId, runId),
+  ]);
+  const drafts = (draftRows?.results ?? []) as Array<{
+    id: string;
+    channel: string;
+    recipient_address: string | null;
+    content_text: string;
+  }>;
+  for (const draft of drafts) {
+    const row: Array<{ text: string; callback_data?: string; url?: string }> = [];
+    if (draft.channel === 'whatsapp' && draft.recipient_address) {
+      const digits = draft.recipient_address.replace(/[^\d]/g, '');
+      if (digits.length >= 7) {
+        const waUrl = `https://wa.me/${digits}?text=${encodeURIComponent(draft.content_text || '')}`;
+        if (waUrl.length <= 1024) {
+          row.push({ text: 'WhatsApp ↗', url: waUrl });
+        }
+      }
+    }
+    const cbData = `cb:draft:sent:${draft.id}`;
+    if (cbData.length <= 64) {
+      row.push({ text: '✓ Mark as sent', callback_data: cbData });
+    }
+    if (row.length > 0) rows.push(row);
+  }
+  const undoCount = Number(((undoCountRow?.results ?? [])[0] as { n?: number } | undefined)?.n ?? 0);
+  if (undoCount > 0) {
+    rows.push([{ text: '↩ Undo', callback_data: 'cb:undo' }]);
+  }
+  return rows.length > 0 ? { inline_keyboard: rows } : null;
 }
 
 /** Concise user-facing failure copy; never stack traces or provider detail. */
@@ -671,35 +677,50 @@ export async function completeRun(
       )
       .bind(replyId, run.workspace_id, run.chat_id, params.channel, params.replyText, run.id, nextSeq, params.nowIso, params.nowIso),
   ];
-  await appendActivity(batch, db, {
-    workspaceId: run.workspace_id,
-    chatId: run.chat_id,
-    runId: run.id,
-    cursorSelect: `(SELECT activity_cursor - 1 FROM chats WHERE id = ?)`,
-    type: 'answer_saved',
-    // Completion metadata referencing the persisted reply — not a repeat of
-    // the streamed preview text. The client files the message locally from
-    // this record instead of re-downloading the transcript.
-    payload: {
-      message_id: replyId,
-      sequence: nextSeq,
-      text: params.replyText,
-      text_truncated: params.replyText.length > 16_000,
-      channel: params.channel,
-    },
-    nowIso: params.nowIso,
-    id: `act_${run.id}_answer`,
-  });
-  await appendActivity(batch, db, {
-    workspaceId: run.workspace_id,
-    chatId: run.chat_id,
-    runId: run.id,
-    cursorSelect: `(SELECT activity_cursor FROM chats WHERE id = ?)`,
-    type: 'run_finished',
-    payload: { status: 'succeeded', message_id: replyId },
-    nowIso: params.nowIso,
-    id: `act_${run.id}_finished`,
-  });
+  const answerActIdx = batch.length;
+  batch.push(
+    db
+      .prepare(
+        `INSERT INTO run_activity (id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, (SELECT activity_cursor - 1 FROM chats WHERE id = ?), ?, ?, ?)
+         RETURNING id, cursor, type, payload_json`,
+      )
+      .bind(
+        `act_${run.id}_answer`,
+        run.workspace_id,
+        run.chat_id,
+        run.id,
+        run.chat_id,
+        'answer_saved',
+        JSON.stringify({
+          message_id: replyId,
+          sequence: nextSeq,
+          text: params.replyText,
+          text_truncated: params.replyText.length > 16_000,
+          channel: params.channel,
+        }),
+        params.nowIso,
+      ),
+  );
+  const finishedActIdx = batch.length;
+  batch.push(
+    db
+      .prepare(
+        `INSERT INTO run_activity (id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at)
+         VALUES (?, ?, ?, ?, (SELECT activity_cursor FROM chats WHERE id = ?), ?, ?, ?)
+         RETURNING id, cursor, type, payload_json`,
+      )
+      .bind(
+        `act_${run.id}_finished`,
+        run.workspace_id,
+        run.chat_id,
+        run.id,
+        run.chat_id,
+        'run_finished',
+        JSON.stringify({ status: 'succeeded', message_id: replyId }),
+        params.nowIso,
+      ),
+  );
   if (run.source_message_id) {
     batch.push(
       db
@@ -726,18 +747,21 @@ export async function completeRun(
       .bind(run.workspace_id, params.attemptId, params.attemptId),
   );
   if (params.channel === 'telegram') {
+    const finalMarkup = await buildFinalReplyMarkup(db, run.workspace_id, run.id).catch(() => null);
     batch.push(
       ...(await telegramDeliveryStatements(db, {
         run,
         kind: 'final',
         key: run.id,
         text: params.replyText,
+        replyMarkup: finalMarkup,
       })),
     );
   }
 
+  let batchResults: D1Result[];
   try {
-    await db.batch(batch);
+    batchResults = await db.batch(batch);
   } catch (err) {
     if (isGuardFailure(err)) {
       throw await classifyCommitFailure(db, run, params.attemptId);
@@ -745,14 +769,20 @@ export async function completeRun(
     throw err;
   }
 
-  // The commit is durable: publish the terminal events to live subscribers in
-  // this actor isolate so completion does not wait for catch-up polling.
-  // Cursors come from the committed rows themselves, never recomputed.
-  const committed = await db
-    .prepare(`SELECT id, cursor, type, payload_json FROM run_activity WHERE id IN (?, ?) AND workspace_id = ?`)
-    .bind(`act_${run.id}_answer`, `act_${run.id}_finished`, run.workspace_id)
-    .all<Record<string, unknown>>();
-  for (const row of committed.results ?? []) {
+  // The commit is durable: publish the terminal events directly from the
+  // RETURNING rows (falling back to a SELECT only when a harness drops them).
+  let committedRows: Record<string, unknown>[] = [
+    ...((batchResults[answerActIdx]?.results ?? []) as Record<string, unknown>[]),
+    ...((batchResults[finishedActIdx]?.results ?? []) as Record<string, unknown>[]),
+  ];
+  if (committedRows.length === 0) {
+    const committed = await db
+      .prepare(`SELECT id, cursor, type, payload_json FROM run_activity WHERE id IN (?, ?) AND workspace_id = ?`)
+      .bind(`act_${run.id}_answer`, `act_${run.id}_finished`, run.workspace_id)
+      .all<Record<string, unknown>>();
+    committedRows = committed.results ?? [];
+  }
+  for (const row of committedRows) {
     const cursor = Number(row['cursor']);
     if (!Number.isSafeInteger(cursor) || cursor <= 0) continue;
     const type = String(row['type']);
@@ -891,12 +921,17 @@ export async function failRunTerminal(
         .bind(run.workspace_id, params.expectedAttemptId, params.expectedAttemptId),
     );
   }
+  const failureMarkup: TelegramReplyMarkup =
+    params.errorCode === 'model_unavailable'
+      ? { inline_keyboard: [[{ text: 'Switch model', callback_data: 'cb:model:list' }]] }
+      : { inline_keyboard: [[{ text: '↻ Retry', callback_data: `cb:retry:${run.id}` }]] };
   batch.push(
     ...(await telegramDeliveryStatements(db, {
       run,
       kind: 'failure',
       key: run.id,
       text: telegramFailureCopy(params.runStatus, params.errorCode, outcome.committed, outcome.unfinished),
+      replyMarkup: failureMarkup,
     })),
   );
   try {
@@ -1024,6 +1059,25 @@ async function waitForInput(
   // The parked question gets its delivery once, in the same parking
   // transition, targeting the canonical pending clarification. A redispatch
   // reuses the identical delivery key, so nothing is sent twice.
+  // Attach compact index-based inline buttons (<=64 bytes) when 2-6 string candidates exist.
+  let questionMarkup: TelegramReplyMarkup | null = null;
+  if (Array.isArray(params.candidates)) {
+    const strCandidates = params.candidates
+      .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      .slice(0, 6);
+    if (strCandidates.length >= 2) {
+      const btnRows: Array<Array<{ text: string; callback_data: string }>> = [];
+      for (let i = 0; i < strCandidates.length; i += 2) {
+        btnRows.push(
+          strCandidates.slice(i, i + 2).map((label, offset) => ({
+            text: label.trim().slice(0, 32),
+            callback_data: `cb:cl:${clarificationId}:${i + offset}`,
+          })),
+        );
+      }
+      questionMarkup = { inline_keyboard: btnRows };
+    }
+  }
   batch.push(
     ...(await telegramDeliveryStatements(db, {
       run,
@@ -1031,6 +1085,7 @@ async function waitForInput(
       key: clarificationId,
       text: params.question,
       clarificationId,
+      replyMarkup: questionMarkup,
     })),
   );
   batch.push(
@@ -1060,20 +1115,22 @@ export async function dispatchOutboxItem(
   db: D1Database,
   outboxId: string,
   workspaceId: string,
-  options: DispatchOptions = {},
+  options: DispatchOptions & { prefetchedItem?: Record<string, unknown> } = {},
 ): Promise<DispatchResult> {
   const handler = options.handler ?? EchoHandler;
   const maxAttempts = options.maxAttempts ?? 3;
   const now = makeNow(options);
   const attemptId = `att_${crypto.randomUUID()}`;
 
-  const item = await db
-    .prepare(
-      `SELECT id, payload_json, status, attempt_count, max_attempts
-       FROM outbox WHERE id = ? AND workspace_id = ?`,
-    )
-    .bind(outboxId, workspaceId)
-    .first<Record<string, unknown>>();
+  const item =
+    options.prefetchedItem ??
+    (await db
+      .prepare(
+        `SELECT id, payload_json, status, attempt_count, max_attempts
+         FROM outbox WHERE id = ? AND workspace_id = ?`,
+      )
+      .bind(outboxId, workspaceId)
+      .first<Record<string, unknown>>());
   if (!item) {
     return { status: 'not_found', run_id: null };
   }
@@ -1116,7 +1173,58 @@ export async function dispatchOutboxItem(
     return { status: 'failed', run_id: null, detail: 'poison' };
   }
 
-  const run = await loadRun(db, workspaceId, payload.run_id);
+  // Batch run metadata, pending transcription check, source message actor,
+  // membership check, source text, and clarification answer in ONE D1 roundtrip.
+  const loadBatch = await db.batch([
+    db
+      .prepare(
+        `SELECT id, workspace_id, chat_id, source_message_id, source_job_id, status, attempt_id, lease_fence
+         FROM agent_runs WHERE id = ? AND workspace_id = ?`,
+      )
+      .bind(payload.run_id, workspaceId),
+    db
+      .prepare(
+        `SELECT 1 AS pending FROM media_transcriptions t
+         JOIN chat_messages m ON m.media_id = t.media_id
+         WHERE m.run_id = ? AND t.route = 'groq_stt' AND t.state IN ('pending', 'running') LIMIT 1`,
+      )
+      .bind(payload.run_id),
+    db
+      .prepare(
+        `SELECT m.user_id, m.raw_payload,
+                EXISTS (SELECT 1 FROM workspace_users wu WHERE wu.workspace_id = ? AND wu.user_id = m.user_id) AS is_member
+         FROM agent_runs r
+         JOIN messages_in m ON m.id = r.source_message_id
+         WHERE r.id = ? AND r.workspace_id = ?`,
+      )
+      .bind(workspaceId, payload.run_id, workspaceId),
+    db
+      .prepare(
+        `SELECT content_text, channel, author_kind FROM chat_messages
+         WHERE run_id = ? ORDER BY sequence ASC LIMIT 1`,
+      )
+      .bind(payload.run_id),
+    db
+      .prepare(
+        `SELECT resolution_response, answer_message_id FROM pending_clarifications
+         WHERE run_id = ? AND status = 'resolved' AND resolution_response IS NOT NULL
+         ORDER BY resolved_at DESC LIMIT 1`,
+      )
+      .bind(payload.run_id),
+  ]);
+  const rawRun = ((loadBatch[0]?.results ?? [])[0] as Record<string, unknown> | undefined) ?? null;
+  const run: LoadedRun | null = rawRun
+    ? {
+        id: String(rawRun['id']),
+        workspace_id: String(rawRun['workspace_id']),
+        chat_id: String(rawRun['chat_id']),
+        source_message_id: rawRun['source_message_id'] ? String(rawRun['source_message_id']) : null,
+        source_job_id: rawRun['source_job_id'] ? String(rawRun['source_job_id']) : null,
+        status: String(rawRun['status']),
+        attempt_id: rawRun['attempt_id'] ? String(rawRun['attempt_id']) : null,
+        lease_fence: Number(rawRun['lease_fence'] ?? 0),
+      }
+    : null;
   if (!run) {
     await db
       .prepare(`UPDATE outbox SET status = 'failed_known', last_error = ?, updated_at = ? WHERE id = ?`)
@@ -1147,18 +1255,8 @@ export async function dispatchOutboxItem(
     return { status: 'deferred', run_id: run.id };
   }
 
-  // A voice run waits for its durable transcript. Transcription runs outside
-  // this turn lease; dispatching early would hand the agent empty media text
-  // and could fork a second logical run. The transcript handler wakes
-  // dispatch when ready; this gate makes recovery safe without a wake-up.
-  const transcriptPending = await db
-    .prepare(
-      `SELECT 1 FROM media_transcriptions t
-       JOIN chat_messages m ON m.media_id = t.media_id
-       WHERE m.run_id = ? AND t.route = 'groq_stt' AND t.state IN ('pending', 'running') LIMIT 1`,
-    )
-    .bind(run.id)
-    .first();
+  // A voice run waits for its durable transcript.
+  const transcriptPending = ((loadBatch[1]?.results ?? [])[0] ?? null) !== null;
   if (transcriptPending) {
     await db
       .prepare(
@@ -1172,30 +1270,56 @@ export async function dispatchOutboxItem(
 
   // Revoked membership denies dispatch: the actor is gone, so the run fails
   // visibly instead of executing without authority.
-  // (A sourceless run needs no fast path: the agent_runs CHECK enforces
-  // exactly one of source_message_id / source_job_id at the schema level.)
-  const actorUserId = await resolveRunActor(db, run);
-  if (actorUserId) {
-    const member = await db
-      .prepare(`SELECT 1 FROM workspace_users WHERE workspace_id = ? AND user_id = ?`)
-      .bind(workspaceId, actorUserId)
-      .first();
-    if (!member) {
-      const failed = await failRunTerminal(db, {
-        run,
-        expectedStatus: 'queued',
-        expectedAttemptId: run.attempt_id,
-        errorCode: 'member_removed',
-        errorMessage: 'Run actor is no longer a workspace member.',
-        outboxId,
-        runStatus: 'failed',
-        nowIso: now(),
-      });
-      return failed
-        ? { status: 'failed', run_id: run.id, detail: 'member_removed' }
-        : { status: 'deferred', run_id: run.id, detail: 'stale_attempt' };
-    }
+  const actorRow = (loadBatch[2]?.results ?? [])[0] as { user_id?: string | null; raw_payload?: string | null; is_member?: number } | undefined;
+  const actorUserId = actorRow?.user_id ? String(actorRow.user_id) : null;
+  if (actorUserId && Number(actorRow?.is_member ?? 0) !== 1) {
+    const failed = await failRunTerminal(db, {
+      run,
+      expectedStatus: 'queued',
+      expectedAttemptId: run.attempt_id,
+      errorCode: 'member_removed',
+      errorMessage: 'Run actor is no longer a workspace member.',
+      outboxId,
+      runStatus: 'failed',
+      nowIso: now(),
+    });
+    return failed
+      ? { status: 'failed', run_id: run.id, detail: 'member_removed' }
+      : { status: 'deferred', run_id: run.id, detail: 'stale_attempt' };
   }
+  const prefetchedMsgRow = (loadBatch[3]?.results ?? [])[0] as Record<string, unknown> | undefined;
+  const prefetchedAnswerRow = (loadBatch[4]?.results ?? [])[0] as { resolution_response?: string | null; answer_message_id?: string | null } | undefined;
+  const prefetchedSource = (() => {
+    if (!run.source_message_id) return { text: '', channel: 'system', sourceTrust: 'member' as const };
+    if (!prefetchedMsgRow) return { text: '', channel: 'web', sourceTrust: 'member' as const };
+    const authorKind = prefetchedMsgRow['author_kind'];
+    const sourceTrust: 'member' | 'forwarded_client' | 'memory' = authorKind === 'member' ? 'member' : 'forwarded_client';
+    let recordsContext: RecordsContext | undefined;
+    try {
+      if (actorRow?.raw_payload) {
+        const canonical = JSON.parse(actorRow.raw_payload) as { records_context?: unknown };
+        if (typeof canonical.records_context === 'string') {
+          const parsed: unknown = JSON.parse(canonical.records_context);
+          const check = validateRecordsContext(parsed);
+          if (check.valid) recordsContext = parsed as RecordsContext;
+        }
+      }
+    } catch {
+      recordsContext = undefined;
+    }
+    return {
+      text: String(prefetchedMsgRow['content_text'] ?? ''),
+      channel: String(prefetchedMsgRow['channel'] ?? 'web'),
+      sourceTrust,
+      ...(recordsContext ? { recordsContext } : {}),
+    };
+  })();
+  const prefetchedAnswer = prefetchedAnswerRow?.resolution_response
+    ? {
+        text: String(prefetchedAnswerRow.resolution_response),
+        messageId: prefetchedAnswerRow.answer_message_id ? String(prefetchedAnswerRow.answer_message_id) : null,
+      }
+    : null;
 
   const lease = await claimWorkspaceLease(db, {
     workspaceId,
@@ -1243,26 +1367,25 @@ export async function dispatchOutboxItem(
   if (options.testHooks?.beforeIncrement) {
     await options.testHooks.beforeIncrement({ attemptId, outboxId });
   }
-  const counted = await db
-    .prepare(
-      `UPDATE outbox SET attempt_count = attempt_count + 1, last_attempt_at = ?, updated_at = ? WHERE id = ?
-       AND status = 'sending' AND (claimed_by IS NULL OR claimed_by = ?)`,
-    )
-    .bind(now(), now(), outboxId, attemptId)
-    .run();
-  if ((counted.meta.changes ?? 0) !== 1) {
+  const countedBatch = await db.batch([
+    db
+      .prepare(
+        `UPDATE outbox SET attempt_count = attempt_count + 1, last_attempt_at = ?, updated_at = ? WHERE id = ?
+         AND status = 'sending' AND (claimed_by IS NULL OR claimed_by = ?)
+         RETURNING attempt_count, max_attempts`,
+      )
+      .bind(now(), now(), outboxId, attemptId),
+  ]);
+  const countedRow = ((countedBatch[0]?.results ?? [])[0] as { attempt_count?: number; max_attempts?: number | null } | undefined) ?? null;
+  if (!countedRow && (countedBatch[0]?.meta?.changes ?? 0) !== 1) {
     // Intent no longer ours (recovery + successor took over between pin and
     // count): stop without running the handler. The pinned run is still ours,
     // so requeue it for a clean retry rather than leaking a running owner.
     await requeueAsHolder(db, { workspaceId, runId: run.id, attemptId, outboxId, nowIso: now() });
     return { status: 'deferred', run_id: run.id, detail: 'stale_attempt' };
   }
-  const freshOutbox = await db
-    .prepare(`SELECT attempt_count, max_attempts FROM outbox WHERE id = ?`)
-    .bind(outboxId)
-    .first<{ attempt_count: number; max_attempts: number | null }>();
-  const attempts = Number(freshOutbox?.attempt_count ?? 1);
-  const itemMax = Number(freshOutbox?.max_attempts ?? item['max_attempts'] ?? maxAttempts);
+  const attempts = Number(countedRow?.attempt_count ?? 1);
+  const itemMax = Number(countedRow?.max_attempts ?? item['max_attempts'] ?? maxAttempts);
   if (attempts > itemMax) {
     const failed = await failRunTerminal(db, {
       run: await loadRun(db, workspaceId, run.id).then((r) => r ?? run),
@@ -1284,6 +1407,8 @@ export async function dispatchOutboxItem(
   // attempt-owned, so a successor's records can never be overwritten.
   const stepArgs = { source_message_id: run.source_message_id, source_job_id: run.source_job_id };
   let outcome: TurnOutcome;
+  let leaseExpiresAtMs = Date.parse(lease.expires_at);
+  const turnSourceChannel = prefetchedSource.channel;
   // Classified by the execution renewal tick when it interrupts its turn;
   // consulted by the post-turn handoff before believing an aborted outcome.
   let renewalInterrupted: RenewalInterruption | null = null;
@@ -1297,6 +1422,7 @@ export async function dispatchOutboxItem(
       attemptId,
       fence: lease.fence,
       nowIso: now(),
+      initialStatus: 'running',
     });
     let recorded: TurnOutcome | null = null;
     if (persisted.replay && persisted.step.status === 'succeeded' && persisted.step.result_json) {
@@ -1328,14 +1454,16 @@ export async function dispatchOutboxItem(
     if (reusable && recorded !== null) {
       outcome = recorded;
     } else {
-      if (persisted.step.attempt_id !== null && persisted.step.attempt_id !== attemptId) {
-        // Re-executing a predecessor's spent receipt: adopt it first so the
-        // successor owns the row it is about to rewrite.
-        await adoptStep(db, persisted.step.id, attemptId, { fence: lease.fence, nowIso: now() });
+      if (persisted.replay) {
+        if (persisted.step.attempt_id !== null && persisted.step.attempt_id !== attemptId) {
+          // Re-executing a predecessor's spent receipt: adopt it first so the
+          // successor owns the row it is about to rewrite.
+          await adoptStep(db, persisted.step.id, attemptId, { fence: lease.fence, nowIso: now() });
+        }
+        await markStepRunning(db, persisted.step.id, attemptId, { fence: lease.fence, nowIso: now() });
       }
-      await markStepRunning(db, persisted.step.id, attemptId, { fence: lease.fence, nowIso: now() });
-      const source = await loadSourceText(db, run);
-      const answer = await loadClarificationAnswer(db, run.id);
+      const source = prefetchedSource;
+      const answer = prefetchedAnswer;
       const turnAbort = new AbortController();
       inflightTurnControllers.set(run.id, turnAbort);
       // Execution-owned coarse lease renewal: a two-round slice with retries
@@ -1395,12 +1523,13 @@ export async function dispatchOutboxItem(
               if (options.testHooks?.beforeRenewal) {
                 await options.testHooks.beforeRenewal({ attemptId, outboxId, phase: 'write' });
               }
-              await renewWorkspaceLease(db, {
+              const renewedLease = await renewWorkspaceLease(db, {
                 workspaceId,
                 attemptId,
                 ttlSeconds: options.leaseTtlSeconds,
                 nowIso: tickNow,
               });
+              leaseExpiresAtMs = Date.parse(renewedLease.expires_at);
             } catch (err) {
               // LeaseError means authority is gone; any other failure is a
               // transient write error with unknown authority. Both abort
@@ -1530,21 +1659,30 @@ export async function dispatchOutboxItem(
     }
   }
 
-  // Renew before committing so a slow handler cannot straddle expiry. The
-  // renewal uses the current clock, never the turn's start time (P0-2).
-  try {
-    await renewWorkspaceLease(db, { workspaceId, attemptId, ttlSeconds: options.leaseTtlSeconds, nowIso: now() });
-  } catch {
-    // Lost the lease mid-turn: requeue only if this attempt still owns the
-    // run; a successor's state is never clobbered.
-    const requeued = await requeueAsHolder(db, {
-      workspaceId,
-      runId: run.id,
-      attemptId,
-      outboxId,
-      nowIso: now(),
-    });
-    return { status: 'deferred', run_id: run.id, detail: requeued ? 'lease_lost' : 'stale_attempt' };
+  // Renew before committing when custom clock/TTL is active or <30s remain on
+  // the lease. With default live clock and >30s left, the atomic holderGuardSql
+  // inside completeRun/waitForInput already verifies w.lease_expires_at > nowIso.
+  const canSkipPreCommitRenew =
+    options.leaseTtlSeconds === undefined &&
+    options.clock === undefined &&
+    options.nowIso === undefined &&
+    Number.isFinite(leaseExpiresAtMs) &&
+    leaseExpiresAtMs - Date.now() > 30_000;
+  if (!canSkipPreCommitRenew) {
+    try {
+      await renewWorkspaceLease(db, { workspaceId, attemptId, ttlSeconds: options.leaseTtlSeconds, nowIso: now() });
+    } catch {
+      // Lost the lease mid-turn: requeue only if this attempt still owns the
+      // run; a successor's state is never clobbered.
+      const requeued = await requeueAsHolder(db, {
+        workspaceId,
+        runId: run.id,
+        attemptId,
+        outboxId,
+        nowIso: now(),
+      });
+      return { status: 'deferred', run_id: run.id, detail: requeued ? 'lease_lost' : 'stale_attempt' };
+    }
   }
 
   try {
@@ -1554,7 +1692,7 @@ export async function dispatchOutboxItem(
         attemptId,
         fence: lease.fence,
         replyText: outcome.replyText,
-        channel: (await loadSourceText(db, run)).channel,
+        channel: turnSourceChannel,
         outboxId,
         nowIso: now(),
       });
@@ -1654,26 +1792,6 @@ export async function dispatchOutboxItem(
   }
 }
 
-/** Durable answer from the latest resolved clarification for a run. */
-async function loadClarificationAnswer(
-  db: D1Database,
-  runId: string,
-): Promise<{ text: string; messageId: string | null } | null> {
-  const row = await db
-    .prepare(
-      `SELECT resolution_response, answer_message_id FROM pending_clarifications
-       WHERE run_id = ? AND status = 'resolved' AND resolution_response IS NOT NULL
-       ORDER BY resolved_at DESC LIMIT 1`,
-    )
-    .bind(runId)
-    .first<{ resolution_response: string | null; answer_message_id: string | null }>();
-  if (!row?.resolution_response) return null;
-  return {
-    text: String(row.resolution_response),
-    messageId: row.answer_message_id ? String(row.answer_message_id) : null,
-  };
-}
-
 /**
  * Dispatches pending outbox items for a workspace, oldest first, within a
  * bounded budget. Queue wake-up order never defines business order: the
@@ -1690,18 +1808,19 @@ export async function dispatchWorkspace(
   for (let i = 0; i < budget; i++) {
     const next = await db
       .prepare(
-        `SELECT id FROM outbox
+        `SELECT id, payload_json, status, attempt_count, max_attempts FROM outbox
          WHERE workspace_id = ? AND destination = 'workspace_actor' AND status = 'pending'
          ORDER BY created_at ASC, id ASC LIMIT 1`,
       )
       .bind(workspaceId)
-      .first<{ id: string }>();
+      .first<Record<string, unknown>>();
     if (!next) break;
-    const result = await dispatchOutboxItem(db, next.id, workspaceId, options);
+    const nextId = String(next['id']);
+    const result = await dispatchOutboxItem(db, nextId, workspaceId, { ...options, prefetchedItem: next });
     results.push(result);
     workerDebug('dispatch', 'outbox item settled', {
       workspaceId,
-      outboxId: next.id,
+      outboxId: nextId,
       run_id: result.run_id,
       status: result.status,
       ...(result.detail ? { detail: result.detail } : {}),

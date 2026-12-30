@@ -1,9 +1,12 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import type { DocumentRevision, GeneratedDocument } from '@otis/contracts';
 import { api } from '../api/client.js';
 import { Button } from './ui/button.js';
 import { FileTextIcon, ArrowDownIcon, AlertCircleIcon, CheckIcon } from './icons.js';
-import { DocumentPreviewDialog } from './DocumentPreviewDialog.js';
+
+const DocumentPreviewDialog = lazy(() =>
+  import('./DocumentPreviewDialog.js').then((m) => ({ default: m.DocumentPreviewDialog })),
+);
 
 export interface DocumentArtifactCardProps {
   workspaceId: string;
@@ -125,13 +128,17 @@ export function DocumentArtifactCard({
         )}
       </div>
 
-      <DocumentPreviewDialog
-        workspaceId={workspaceId}
-        documentId={document.id}
-        revisionId={revision?.id}
-        isOpen={dialogOpen}
-        onClose={() => setDialogOpen(false)}
-      />
+      {dialogOpen && (
+        <Suspense fallback={null}>
+          <DocumentPreviewDialog
+            workspaceId={workspaceId}
+            documentId={document.id}
+            revisionId={revision?.id}
+            isOpen={dialogOpen}
+            onClose={() => setDialogOpen(false)}
+          />
+        </Suspense>
+      )}
     </>
   );
 }

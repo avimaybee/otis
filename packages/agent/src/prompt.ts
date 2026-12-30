@@ -122,13 +122,6 @@ export function renderSystemPrompt(context?: DynamicPromptContext): string {
     if (context.actingMemberLanguage && context.actingMemberLanguage !== 'auto' && context.actingMemberLanguage !== 'en') {
       parts.push(`Preferred Language: ${context.actingMemberLanguage}`);
     }
-    if (context.currentDateIso) {
-      if (context.currentTimezone) {
-        parts.push(`Current Date/Time: ${context.currentDateIso} (${context.currentTimezone})`);
-      } else {
-        parts.push(`Current Date/Time: ${context.currentDateIso} (Timezone: unknown - ask to confirm timezone when resolving relative or local date/time deadlines)`);
-      }
-    }
 
     if (context.latestBriefItems && context.latestBriefItems.length > 0) {
       parts.push('\nLatest Brief Items (Use to resolve ordinal references such as "the first one" or "the second task"):\n' + context.latestBriefItems.map((item) => `- #${item.position}: "${item.title}" (task_id: ${item.taskId ?? 'none'}, entity_id: ${item.entityId ?? 'none'})`).join('\n'));
@@ -180,6 +173,19 @@ export function renderSystemPrompt(context?: DynamicPromptContext): string {
 
     if (context.pendingOperationPrompt) {
       parts.push(`\nPending Operation Awaiting Clarification:\n${context.pendingOperationPrompt}`);
+    }
+
+    // Place volatile timestamp at the end of the prompt and quantize to the
+    // minute so provider prefix caches stay warm across turns.
+    if (context.currentDateIso) {
+      const quantizedDate = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(context.currentDateIso)
+        ? `${context.currentDateIso.slice(0, 16)}Z`
+        : context.currentDateIso;
+      if (context.currentTimezone) {
+        parts.push(`\nCurrent Date/Time: ${quantizedDate} (${context.currentTimezone})`);
+      } else {
+        parts.push(`\nCurrent Date/Time: ${quantizedDate} (Timezone: unknown - ask to confirm timezone when resolving relative or local date/time deadlines)`);
+      }
     }
 
     if (parts.length > 0) {

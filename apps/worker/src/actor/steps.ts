@@ -71,6 +71,7 @@ export async function persistStep(
     attemptId: string;
     fence?: number;
     nowIso?: string;
+    initialStatus?: 'planned' | 'running';
   },
 ): Promise<{ step: PersistedStep; replay: boolean; foreign: boolean }> {
   const argsHash = await hashStepArguments(params.args);
@@ -131,11 +132,12 @@ export async function persistStep(
   }
 
   const id = `stp_${crypto.randomUUID()}`;
+  const insertStatus = params.initialStatus ?? 'planned';
   try {
     const inserted = await db
       .prepare(
         `INSERT INTO run_steps (id, run_id, workspace_id, step_index, tool_name, arguments_hash, arguments_json, status, attempt_id, created_at, updated_at)
-         SELECT ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?, ?
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
          WHERE EXISTS (
            SELECT 1 FROM agent_runs r
            JOIN workspaces w ON w.id = r.workspace_id
@@ -153,6 +155,7 @@ export async function persistStep(
         params.toolName,
         argsHash,
         JSON.stringify(params.args ?? null),
+        insertStatus,
         params.attemptId,
         now,
         now,
@@ -184,7 +187,7 @@ export async function persistStep(
       run_id: params.runId,
       step_index: params.stepIndex,
       tool_name: params.toolName,
-      status: 'planned',
+      status: insertStatus,
       result_json: null,
       action_id: null,
       attempt_id: params.attemptId,
@@ -332,6 +335,46 @@ export async function markStepRunning(
   if ((result.meta.changes ?? 0) !== 1) {
     throw new StepError('stale_attempt', 'Step write rejected: turn is not running or lease is not held.');
   }
+}
+
+export function buildCompleteStepStatement(
+  db: D1Database,
+  stepId: string,
+  attemptId: string,
+  params: { resultJson: string; actionId?: string | null; fence?: number; nowIso?: string },
+): D1PreparedStatement {
+  const now = params.nowIso ?? new Date().toISOString();
+  const fence = params.fence ?? null;
+  return db
+    .prepare(
+      `UPDATE run_steps SET status = 'succeeded', result_json = ?, action_id = ?, updated_at = ?
+       WHERE id = ? AND attempt_id = ?
+         AND EXISTS (
+           SELECT 1 FROM agent_runs r
+           JOIN run_steps s ON s.run_id = r.id
+           JOIN workspaces w ON w.id = r.workspace_id
+           WHERE s.id = ? AND r.status = 'running' AND r.attempt_id = ?
+             AND (? IS NULL OR r.lease_fence = ?)
+             AND (? IS NULL OR w.lease_fence = ?)
+             AND w.lease_owner = ? AND w.lease_attempt_id = ? AND w.lease_expires_at > ?
+         )`,
+    )
+    .bind(
+      params.resultJson,
+      params.actionId ?? null,
+      now,
+      stepId,
+      attemptId,
+      stepId,
+      attemptId,
+      fence,
+      fence,
+      fence,
+      fence,
+      attemptId,
+      attemptId,
+      now,
+    );
 }
 
 export async function completeStep(

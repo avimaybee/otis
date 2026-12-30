@@ -99,7 +99,45 @@ function render(source: string): TelegramFormattedPart {
         case 'blockquote':
           // Avoid illegal nested blockquote/link/code entities.
           write('│ '); children(node, '\n│ ', depth); break;
-        case 'table': children(node, '\n', depth); break;
+        case 'table': {
+          const rows = node.children ?? [];
+          if (rows.length === 0) break;
+          const headerCells = (rows[0]?.children ?? []);
+          const dataRows = rows.slice(1);
+          if (dataRows.length === 0 || headerCells.length === 0) {
+            children(node, '\n', depth);
+            break;
+          }
+          // Render header labels as plain strings so they stay concise in mobile cards.
+          const headerText = (cell: MarkdownNode): string => {
+            if (typeof cell.value === 'string') return cell.value;
+            return (cell.children ?? []).map(headerText).join('');
+          };
+          const headers = headerCells.map((cell) => headerText(cell).trim());
+          dataRows.forEach((row, rowIdx) => {
+            if (rowIdx > 0) write('\n\n');
+            const cells = row.children ?? [];
+            const titleCell = cells[0];
+            if (titleCell) {
+              const titleStart = text.length;
+              children(titleCell, '', depth + 2);
+              if (text.length > titleStart) span('bold', titleStart);
+            }
+            for (let c = 1; c < cells.length; c++) {
+              const cell = cells[c]!;
+              const label = headers[c] || '';
+              write('\n• ');
+              if (label) {
+                const labelStart = text.length;
+                write(label);
+                span('bold', labelStart);
+                write(': ');
+              }
+              children(cell, '', depth + 2);
+            }
+          });
+          break;
+        }
         case 'tableRow': children(node, ' | ', depth); break;
         case 'break': write('\n'); break;
         case 'thematicBreak': write('────────'); break;

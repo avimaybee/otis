@@ -418,13 +418,18 @@ describe('End-to-End UI to Backend Flow Verification', () => {
     vi.spyOn(api, 'models').mockResolvedValue({ models: DEFAULT_MODELS, current_command_key: 'mimo-25', default_command_key: 'mimo-25' });
     vi.spyOn(api, 'clarifications').mockResolvedValue({ clarifications: [] });
     vi.spyOn(api, 'activity').mockResolvedValue({ activities: [], latest_cursor: 0 } as never);
+    vi.spyOn(api, 'chatSnapshot').mockRejectedValue(
+      new ApiError(404, 'not_found', 'API endpoint not found.'),
+    );
     vi.spyOn(api, 'getChat').mockRejectedValue(new Error('snapshot failed'));
     vi.spyOn(api, 'listMessages').mockResolvedValue({ chat_id: 'chat_failed', messages: [], next_before_sequence: null });
 
     const view = await mount(<RouteShell />);
 
-    expect(view.host.textContent).not.toContain('Opening conversation');
-    expect(view.host.textContent).toContain('Could not open this conversation');
+    await vi.waitFor(() => {
+      expect(view.host.textContent).not.toContain('Opening conversation');
+      expect(view.host.textContent).toContain('Could not open this conversation');
+    });
 
     await view.unmount();
   });
@@ -853,7 +858,10 @@ describe('End-to-End UI to Backend Flow Verification', () => {
       <RouteShell />
     );
 
-    // Expand working disclosure
+    // Wait for transcript/working disclosure to mount
+    await vi.waitFor(() => {
+      expect(view.host.querySelector('.otis-working__disclosure')).toBeTruthy();
+    });
     const disclosure = view.host.querySelector('.otis-working__disclosure') as HTMLButtonElement;
     await React.act(async () => disclosure.click());
 
@@ -862,11 +870,13 @@ describe('End-to-End UI to Backend Flow Verification', () => {
     expect(inspectBtn).toBeTruthy();
     await React.act(async () => inspectBtn.click());
 
-    // DetailPane opens and fetches action & undo preview
-    expect(actionSpy).toHaveBeenCalledWith(WS, 'act_target_1');
-    expect(previewSpy).toHaveBeenCalledWith(WS, 'act_target_1', 'from_here');
-    expect(view.host.textContent).toContain('Created follow-up for Friday');
-    expect(view.host.textContent).toContain('Call Bistro on Friday');
+    // DetailPane is lazy-loaded; wait for it to mount and fetch action & undo preview.
+    await vi.waitFor(() => {
+      expect(actionSpy).toHaveBeenCalledWith(WS, 'act_target_1');
+      expect(previewSpy).toHaveBeenCalledWith(WS, 'act_target_1', 'from_here');
+      expect(view.host.textContent).toContain('Created follow-up for Friday');
+      expect(view.host.textContent).toContain('Call Bistro on Friday');
+    });
 
     // Switch mode to "Only this action"
     const singleBtn = Array.from(view.host.querySelectorAll('button')).find(b => b.textContent === 'Only this action') as HTMLButtonElement;
@@ -951,10 +961,12 @@ describe('End-to-End UI to Backend Flow Verification', () => {
     // Click source link -> opens SourcePane
     await React.act(async () => sourceLink.click());
 
-    expect(memSourceSpy).toHaveBeenCalledWith(WS, 'mem_1');
-    expect(view.host.textContent).toContain('Bistro prefers Romanian and Hungarian language menus.');
-    expect(view.host.textContent).toContain('Met with owner. They asked for Hungarian and Romanian translation.');
-    expect(view.host.textContent).toContain('Stated directly');
+    await vi.waitFor(() => {
+      expect(memSourceSpy).toHaveBeenCalledWith(WS, 'mem_1');
+      expect(view.host.textContent).toContain('Bistro prefers Romanian and Hungarian language menus.');
+      expect(view.host.textContent).toContain('Met with owner. They asked for Hungarian and Romanian translation.');
+      expect(view.host.textContent).toContain('Stated directly');
+    });
 
     // Click "Open source conversation"
     const openSourceBtn = Array.from(view.host.querySelectorAll('button')).find(b => b.textContent === 'Open source conversation') as HTMLButtonElement;
@@ -1013,9 +1025,10 @@ describe('End-to-End UI to Backend Flow Verification', () => {
     const settingsBtn = Array.from(view.host.querySelectorAll('button')).find(b => b.textContent === 'Settings') as HTMLButtonElement;
     expect(settingsBtn).toBeTruthy();
     await React.act(async () => settingsBtn.click());
-
-    // Settings modal is open
-    expect(view.host.querySelector('.otis-overlay--settings')).toBeTruthy();
+    // SettingsPane is lazy-loaded; wait for the Suspense boundary to resolve.
+    await vi.waitFor(() => {
+      expect(view.host.querySelector('.otis-overlay--settings')).toBeTruthy();
+    });
 
     // Verify Account profile and UTC time standard presentation
     expect(view.host.textContent).toContain('Account');
@@ -1074,6 +1087,9 @@ describe('End-to-End UI to Backend Flow Verification', () => {
     // Open settings
     const settingsBtn = Array.from(view.host.querySelectorAll('button')).find(b => b.textContent === 'Settings') as HTMLButtonElement;
     await React.act(async () => settingsBtn.click());
+    await vi.waitFor(() => {
+      expect(view.host.querySelector('.otis-overlay--settings')).toBeTruthy();
+    });
 
     // Switch to Workspace tab
     const wsTab = Array.from(view.host.querySelectorAll('[role="tab"]')).find(t => t.textContent === 'Kerning') as HTMLElement;

@@ -477,53 +477,71 @@ export async function listChatMessages(
 
   const rows = (await db.prepare(query).bind(...binds).all<Record<string, unknown>>()).results || [];
 
-  // Attached still images for the listed messages, in send order. One
-  // bounded query over the page's message ids; messages without attachments
-  // simply map to an empty list.
+  // Attached images and documents for the listed messages in one batched D1 roundtrip.
   const ids = rows.map((r) => String(r['id']));
   const attached = new Map<string, string[]>();
+  const docAttached = new Map<string, string[]>();
   if (ids.length > 0) {
+    const placeholders = ids.map(() => '?').join(',');
     try {
-      const placeholders = ids.map(() => '?').join(',');
-      const linkRows = (
-        await db
+      const [imgRes, docRes] = await db.batch([
+        db
           .prepare(
             `SELECT chat_message_id, media_id FROM message_image_attachments
              WHERE workspace_id = ? AND chat_message_id IN (${placeholders}) ORDER BY position ASC`,
           )
-          .bind(workspaceId, ...ids)
-          .all<{ chat_message_id: string; media_id: string }>()
-      ).results || [];
-      for (const link of linkRows) {
-        const list = attached.get(link.chat_message_id) ?? [];
-        list.push(link.media_id);
-        attached.set(link.chat_message_id, list);
-      }
-    } catch {
-      // Degrade gracefully if attachment table is temporarily inaccessible
-    }
-  }
-
-  const docAttached = new Map<string, string[]>();
-  if (ids.length > 0) {
-    try {
-      const placeholders = ids.map(() => '?').join(',');
-      const docLinkRows = (
-        await db
+          .bind(workspaceId, ...ids),
+        db
           .prepare(
             `SELECT chat_message_id, media_id FROM message_document_attachments
              WHERE workspace_id = ? AND chat_message_id IN (${placeholders}) ORDER BY position ASC`,
           )
-          .bind(workspaceId, ...ids)
-          .all<{ chat_message_id: string; media_id: string }>()
-      ).results || [];
-      for (const link of docLinkRows) {
+          .bind(workspaceId, ...ids),
+      ]);
+      for (const link of (imgRes?.results ?? []) as Array<{ chat_message_id: string; media_id: string }>) {
+        const list = attached.get(link.chat_message_id) ?? [];
+        list.push(link.media_id);
+        attached.set(link.chat_message_id, list);
+      }
+      for (const link of (docRes?.results ?? []) as Array<{ chat_message_id: string; media_id: string }>) {
         const list = docAttached.get(link.chat_message_id) ?? [];
         list.push(link.media_id);
         docAttached.set(link.chat_message_id, list);
       }
     } catch {
-      // Degrade gracefully if document attachment table is temporarily inaccessible
+      // Degrade gracefully if an attachment table is temporarily inaccessible; fall back per table.
+      try {
+        const linkRows = (
+          await db
+            .prepare(
+              `SELECT chat_message_id, media_id FROM message_image_attachments
+               WHERE workspace_id = ? AND chat_message_id IN (${placeholders}) ORDER BY position ASC`,
+            )
+            .bind(workspaceId, ...ids)
+            .all<{ chat_message_id: string; media_id: string }>()
+        ).results || [];
+        for (const link of linkRows) {
+          const list = attached.get(link.chat_message_id) ?? [];
+          list.push(link.media_id);
+          attached.set(link.chat_message_id, list);
+        }
+      } catch { /* ignore */ }
+      try {
+        const docLinkRows = (
+          await db
+            .prepare(
+              `SELECT chat_message_id, media_id FROM message_document_attachments
+               WHERE workspace_id = ? AND chat_message_id IN (${placeholders}) ORDER BY position ASC`,
+            )
+            .bind(workspaceId, ...ids)
+            .all<{ chat_message_id: string; media_id: string }>()
+        ).results || [];
+        for (const link of docLinkRows) {
+          const list = docAttached.get(link.chat_message_id) ?? [];
+          list.push(link.media_id);
+          docAttached.set(link.chat_message_id, list);
+        }
+      } catch { /* ignore */ }
     }
   }
 
@@ -642,10 +660,45 @@ export async function acceptWebMessage(
   });
   const fingerprint = await sha256(canonicalPayload);
 
-  const member = await db.prepare(`SELECT 1 FROM workspace_users WHERE workspace_id = ? AND user_id = ?`).bind(params.workspaceId, params.userId).first();
+  // Batch independent pre-checks: membership, chat + author, dedupe row, and
+  // thinking snapshot metadata (single D1 roundtrip instead of 4–5).
+  const preBatch = await db.batch([
+    db.prepare(`SELECT 1 AS ok FROM workspace_users WHERE workspace_id = ? AND user_id = ?`).bind(params.workspaceId, params.userId),
+    db.prepare(
+      `SELECT id, workspace_id, author_user_id, (SELECT display_name FROM users WHERE users.id = chats.author_user_id) AS author_display_name,
+              title, model_override, thinking_override_json, is_archived, activity_cursor, created_at, updated_at, last_activity_at
+       FROM chats WHERE id = ? AND workspace_id = ?`,
+    ).bind(params.chatId, params.workspaceId),
+    db.prepare(
+      `SELECT id, workspace_id, user_id, chat_id, payload_fingerprint, acceptance_sequence
+       FROM messages_in WHERE channel = 'web' AND external_id = ?`,
+    ).bind(params.clientMessageId),
+    db.prepare(
+      `SELECT default_model FROM workspace_settings WHERE workspace_id = ?`,
+    ).bind(params.workspaceId),
+  ]);
+  const member = ((preBatch[0] as unknown as { results?: Record<string, unknown>[] }).results ?? [])[0] ?? null;
   if (!member) throw new ForbiddenError('User is no longer an active member of this workspace.');
-  const authorChat = await getChat(db, params.workspaceId, params.chatId);
-  if (!authorChat) throw new NotFoundError('Chat not found in this workspace.');
+  const rawChat = ((preBatch[1] as unknown as { results?: Record<string, unknown>[] }).results ?? [])[0] ?? null;
+  if (!rawChat) throw new NotFoundError('Chat not found in this workspace.');
+  const authorChat: Chat = {
+    id: String(rawChat['id']),
+    workspace_id: String(rawChat['workspace_id']),
+    author_user_id: String(rawChat['author_user_id']),
+    author_display_name: rawChat['author_display_name'] ? String(rawChat['author_display_name']) : null,
+    title: String(rawChat['title']),
+    model_override: rawChat['model_override'] ? String(rawChat['model_override']) : null,
+    thinking_override: (() => {
+      if (!rawChat['thinking_override_json']) return null;
+      try { return JSON.parse(String(rawChat['thinking_override_json'])) as { model_key: string; choice_id: string }; } catch { return null; }
+    })(),
+    thinking_override_json: rawChat['thinking_override_json'] ? String(rawChat['thinking_override_json']) : null,
+    is_archived: Boolean(rawChat['is_archived']),
+    activity_cursor: Number(rawChat['activity_cursor']),
+    created_at: String(rawChat['created_at']),
+    updated_at: String(rawChat['updated_at']),
+    last_activity_at: String(rawChat['last_activity_at']),
+  };
   if (authorChat.author_user_id !== params.userId) throw new ForbiddenError('Only the chat author can append messages to this conversation.');
 
   // 0. Identical-retry replay before any attachment validation: when
@@ -653,13 +706,8 @@ export async function acceptWebMessage(
   // and fingerprint return the already-accepted message/run instead of
   // failing on already-linked files. Reuse by a different payload stays a
   // conflict; reuse of the same files by a different message stays forbidden.
-  const existingInbound = await db
-    .prepare(
-      `SELECT id, workspace_id, user_id, chat_id, payload_fingerprint, acceptance_sequence
-       FROM messages_in WHERE channel = 'web' AND external_id = ?`
-    )
-    .bind(params.clientMessageId)
-    .first<Record<string, unknown>>();
+  const existingInbound = ((preBatch[2] as unknown as { results?: Record<string, unknown>[] }).results ?? [])[0] ?? null;
+  const prefetchedDefaultModel = (((preBatch[3] as unknown as { results?: Array<{ default_model?: string | null }> }).results ?? [])[0]?.default_model) ?? null;
 
   if (existingInbound) {
     // Check if it's the exact same caller, workspace, chat, and payload
@@ -873,11 +921,47 @@ export async function acceptWebMessage(
   const outboxId = `out_${crypto.randomUUID()}`;
   const activityId = `act_${crypto.randomUUID()}`;
 
-  const { thinkingSnapshotJson } = await resolveThinkingSnapshot(db, {
-    workspaceId: params.workspaceId,
-    chatId: params.chatId,
-    ...(params.command ? { command: params.command } : {}),
-  });
+  // Compute thinking snapshot in-memory from pre-fetched chat + workspace_settings rows.
+  let effectiveModelKey = authorChat.model_override ?? prefetchedDefaultModel ?? DEFAULT_CHAT_MODEL;
+  if (params.command && 'modelOverride' in params.command) {
+    effectiveModelKey = params.command.modelOverride ?? prefetchedDefaultModel ?? DEFAULT_CHAT_MODEL;
+  }
+  let effectiveThinkingOverride: { model_key: string; choice_id: string } | null = null;
+  if (params.command && 'thinkingOverride' in params.command) {
+    effectiveThinkingOverride = params.command.thinkingOverride ?? null;
+  } else if (authorChat.thinking_override_json) {
+    try {
+      const parsed = JSON.parse(authorChat.thinking_override_json) as { model_key?: string; choice_id?: string };
+      if (parsed.model_key === effectiveModelKey && typeof parsed.choice_id === 'string') {
+        effectiveThinkingOverride = { model_key: parsed.model_key, choice_id: parsed.choice_id };
+      }
+    } catch {
+      effectiveThinkingOverride = null;
+    }
+  }
+  const thinkingEntry = PRODUCTION_REGISTRY.entries.find((e) => e.commandKey === effectiveModelKey);
+  const targetChoiceId = effectiveThinkingOverride?.choice_id ?? thinkingEntry?.thinking?.defaultChoiceId;
+  const thinkingChoice = thinkingEntry?.thinking?.choices.find((c) => c.id === targetChoiceId);
+  const thinkingSnapshotJson = JSON.stringify(
+    thinkingEntry && thinkingChoice
+      ? {
+          version: 1,
+          model_key: thinkingEntry.commandKey,
+          endpoint_family: thinkingEntry.endpointFamily,
+          choice_id: thinkingChoice.id,
+          choice_label: thinkingChoice.label,
+          request: thinkingChoice.request,
+          evidence_ref: thinkingChoice.evidenceRef ?? null,
+        }
+      : {
+          version: 1,
+          model_key: effectiveModelKey,
+          endpoint_family: thinkingEntry?.endpointFamily ?? 'gemini-interactions',
+          choice_id: 'default',
+          choice_label: 'Provider default',
+          request: { kind: 'provider_default' },
+        },
+  );
 
   const shouldAutoName = (chat.title === 'New conversation' || chat.title === 'Untitled conversation') && Boolean(text) && !text.startsWith('/');
   const autoTitle = shouldAutoName ? generateChatTitle(text) : null;
@@ -891,8 +975,9 @@ export async function acceptWebMessage(
   // Step 5: Insert chat_messages
   // Step 6: Insert run_activity ('message_accepted')
   // Step 7: Insert outbox for WorkspaceActor
+  let commitResults: D1Result[];
   try {
-    await db.batch([
+    commitResults = await db.batch([
       ...(mediaContext ? [
         mediaValidatedGuardStatement(db, {
           workspaceId: params.workspaceId,
@@ -953,7 +1038,8 @@ export async function acceptWebMessage(
       db
         .prepare(
           `INSERT INTO messages_in (id, workspace_id, user_id, channel, external_id, payload_fingerprint, raw_payload, status, acceptance_sequence, chat_id, created_at, updated_at)
-           VALUES (?, ?, ?, 'web', ?, ?, ?, 'queued', (SELECT last_acceptance_sequence FROM workspaces WHERE id = ?), ?, ?, ?)`
+           VALUES (?, ?, ?, 'web', ?, ?, ?, 'queued', (SELECT last_acceptance_sequence FROM workspaces WHERE id = ?), ?, ?, ?)
+           RETURNING acceptance_sequence`
         )
         .bind(
           messageInId,
@@ -1147,13 +1233,23 @@ export async function acceptWebMessage(
     throw err;
   }
 
-  // Read back the committed acceptance_sequence directly from THIS message
-  const msgRow = await db
-    .prepare(`SELECT acceptance_sequence FROM messages_in WHERE id = ?`)
-    .bind(messageInId)
-    .first<{ acceptance_sequence: number }>();
-
-  const acceptanceSequence = msgRow ? Number(msgRow.acceptance_sequence) : 1;
+  // Read acceptance_sequence directly from the RETURNING result in the commit
+  // batch, avoiding an extra post-commit D1 roundtrip.
+  let acceptanceSequence: number | null = null;
+  for (const res of commitResults) {
+    const first = (res.results ?? [])[0] as { acceptance_sequence?: number } | undefined;
+    if (first && typeof first.acceptance_sequence === 'number') {
+      acceptanceSequence = first.acceptance_sequence;
+      break;
+    }
+  }
+  if (acceptanceSequence === null) {
+    const msgRow = await db
+      .prepare(`SELECT acceptance_sequence FROM messages_in WHERE id = ?`)
+      .bind(messageInId)
+      .first<{ acceptance_sequence: number }>();
+    acceptanceSequence = msgRow ? Number(msgRow.acceptance_sequence) : 1;
+  }
 
   return {
     status: 'accepted',

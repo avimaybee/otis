@@ -192,6 +192,7 @@ export async function acceptTelegramVoiceMessage(
     workspaceId: params.workspaceId,
     actorUserId: params.userId,
     chatId: params.chatId,
+    platformKeys: params.platformKeys,
   });
   const route = await resolveVoiceRouteForWorkspace(params.db, {
     workspaceId: params.workspaceId,

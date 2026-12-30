@@ -197,7 +197,8 @@ export type CommandEffect =
   | { type: 'set_chat_model'; chatId: string; commandKey: string | null }
   | { type: 'set_chat_thinking'; chatId: string; thinkingOverride: { model_key: string; choice_id: string } | null }
   | { type: 'set_active_workspace'; workspaceId: string }
-  | { type: 'request_undo'; actionId: string | null; mode: 'from_here' | 'single' };
+  | { type: 'request_undo'; actionId: string | null; mode: 'from_here' | 'single' }
+  | { type: 'start_new_chat' };
 
 export function resolveModelAlias(input: string): string {
   const query = input.trim().toLowerCase();
@@ -270,6 +271,62 @@ export async function executeCommand(
   }
 
   switch (parsed.name) {
+    case 'new':
+      if (context.surface !== 'telegram') {
+        return { kind: 'reply', text: 'Use the New chat button to start a fresh conversation.', effects: [] };
+      }
+      return {
+        kind: 'reply',
+        text: 'Started a fresh conversation. Send your next note whenever you’re ready.',
+        effects: [{ type: 'start_new_chat' }],
+      };
+
+    case 'status': {
+      const todayDate = new Date().toISOString().slice(0, 10);
+      const batch = await context.db.batch([
+        context.db.prepare(`SELECT name FROM workspaces WHERE id = ?`).bind(context.workspaceId),
+        context.db.prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`).bind(context.workspaceId),
+        context.db
+          .prepare(`SELECT COUNT(*) AS n FROM tasks WHERE workspace_id = ? AND status = 'open'`)
+          .bind(context.workspaceId),
+        context.db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM tasks
+             WHERE workspace_id = ? AND status = 'open' AND due_local_date IS NOT NULL AND due_local_date < ?`,
+          )
+          .bind(context.workspaceId, todayDate),
+        context.db
+          .prepare(`SELECT COUNT(*) AS n FROM pending_clarifications WHERE workspace_id = ? AND status = 'pending'`)
+          .bind(context.workspaceId),
+        context.db
+          .prepare(`SELECT COUNT(*) AS n FROM agent_runs WHERE workspace_id = ? AND status IN ('queued', 'running')`)
+          .bind(context.workspaceId),
+      ]);
+      const wsName = String(((batch[0]?.results ?? [])[0] as { name?: string } | undefined)?.name ?? 'Workspace');
+      const defaultKey = ((batch[1]?.results ?? [])[0] as { default_model?: string | null } | undefined)?.default_model ?? DEFAULT_CHAT_MODEL;
+      const effectiveKey = chat?.model_override ?? defaultKey;
+      const modelEntry = PRODUCTION_REGISTRY.entries.find((e) => e.commandKey === effectiveKey);
+      const modelLabel = modelEntry?.displayName ?? effectiveKey;
+      const thinkingChoice =
+        chat?.thinking_override && chat.thinking_override.model_key === effectiveKey
+          ? modelEntry?.thinking?.choices.find((c) => c.id === chat.thinking_override!.choice_id)?.label ?? chat.thinking_override.choice_id
+          : modelEntry?.thinking?.defaultChoiceId
+            ? modelEntry.thinking.choices.find((c) => c.id === modelEntry.thinking!.defaultChoiceId)?.label ?? 'Default'
+            : 'Default';
+      const openTasks = Number(((batch[2]?.results ?? [])[0] as { n?: number } | undefined)?.n ?? 0);
+      const overdueTasks = Number(((batch[3]?.results ?? [])[0] as { n?: number } | undefined)?.n ?? 0);
+      const pendingQuestions = Number(((batch[4]?.results ?? [])[0] as { n?: number } | undefined)?.n ?? 0);
+      const activeRuns = Number(((batch[5]?.results ?? [])[0] as { n?: number } | undefined)?.n ?? 0);
+      const lines = [
+        `Workspace: ${wsName}`,
+        `Model: ${modelLabel} (${thinkingChoice})`,
+        `Open tasks: ${openTasks}${overdueTasks > 0 ? ` (${overdueTasks} overdue)` : ''}`,
+        `Pending questions: ${pendingQuestions}`,
+        `Active runs: ${activeRuns}`,
+      ];
+      return { kind: 'reply', text: lines.join('\n'), effects: [] };
+    }
+
     case 'help':
       return { kind: 'reply', text: renderHelp(context.surface), effects: [] };
 

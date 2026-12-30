@@ -40,6 +40,7 @@ export const THINKING_FLUSH_MS = 400;
 export const THINKING_MAX_DISPLAY_CHARS = 24_000;
 
 export type StreamPublishFn = (key: string, type: PublicActivityType, payload: unknown) => Promise<void>;
+export type StreamPublishBatchFn = (items: Array<{ key: string; type: PublicActivityType; payload: unknown }>) => Promise<void>;
 
 export interface ThinkingInput {
   text: string;
@@ -108,6 +109,7 @@ export class StreamPublisher {
      */
     private readonly isAborted?: () => boolean,
     generation = '',
+    private readonly publishBatch?: StreamPublishBatchFn,
   ) {
     this.budget = sharedBudget ?? createThinkingBudget();
     this.generation = generation;
@@ -315,17 +317,33 @@ export class StreamPublisher {
   }
 
   private async flushTextWork(): Promise<void> {
-    while (this.textBuffer && this.textChunks < TEXT_MAX_CHUNKS) {
-      const text = this.textBuffer.slice(0, TEXT_CHUNK_CHARS);
-      const chunk = this.textChunks;
-      await this.publish(this.key(`text${chunk}`), 'text_chunk', {
-        text,
-        round_index: this.roundIndex,
-      });
-      this.textBuffer = this.textBuffer.slice(TEXT_CHUNK_CHARS);
-      this.textChunks += 1;
+    if (!this.textBuffer || this.textChunks >= TEXT_MAX_CHUNKS) {
+      if (this.textChunks >= TEXT_MAX_CHUNKS) this.textBuffer = '';
+      if (!this.textBuffer) this.textBufferedAt = null;
+      return;
     }
-    if (this.textChunks >= TEXT_MAX_CHUNKS) this.textBuffer = '';
+    const items: Array<{ key: string; type: PublicActivityType; payload: unknown }> = [];
+    let remaining = this.textBuffer;
+    let chunk = this.textChunks;
+    while (remaining && chunk < TEXT_MAX_CHUNKS) {
+      const text = remaining.slice(0, TEXT_CHUNK_CHARS);
+      items.push({
+        key: this.key(`text${chunk}`),
+        type: 'text_chunk',
+        payload: { text, round_index: this.roundIndex },
+      });
+      remaining = remaining.slice(TEXT_CHUNK_CHARS);
+      chunk += 1;
+    }
+    if (this.publishBatch && items.length > 1) {
+      await this.publishBatch(items);
+    } else {
+      for (const item of items) {
+        await this.publish(item.key, item.type, item.payload);
+      }
+    }
+    this.textBuffer = chunk >= TEXT_MAX_CHUNKS ? '' : remaining;
+    this.textChunks = chunk;
     if (!this.textBuffer) this.textBufferedAt = null;
   }
 

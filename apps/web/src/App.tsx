@@ -6,15 +6,18 @@
  * authentication.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
 import type { User, WorkspaceSummary } from '@otis/contracts';
 import { clientSignOut } from './firebase.js';
 import { SessionContext, createAppRouter } from './router.js';
-import { SignInView } from './components/SignInView.js';
 import { UnavailableScreen } from './components/UnavailableScreen.js';
 import { UpdatePrompt } from './components/UpdatePrompt.js';
+
+const SignInView = lazy(() =>
+  import('./components/SignInView.js').then((m) => ({ default: m.SignInView })),
+);
 import { Button } from './components/ui/button.js';
 import { Input } from './components/ui/input.js';
 import { clearUserOutbox } from './api/outbox.js';
@@ -127,29 +130,46 @@ type State =
  * revoke that did not finish instead of passing silently.
  */
 export const SIGN_OUT_SERVER_TIMEOUT_MS = 8_000;
+const SESSION_REVALIDATE_COOLDOWN_MS = 30_000;
+
+function isSameSessionState(
+  prev: State,
+  nextUser: User,
+  nextWorkspaces: WorkspaceSummary[],
+): boolean {
+  if (nextWorkspaces.length === 0) {
+    return (
+      prev.status === 'no_workspace' &&
+      prev.user.id === nextUser.id &&
+      prev.user.display_name === nextUser.display_name
+    );
+  }
+  if (prev.status !== 'ready') return false;
+  if (prev.user.id !== nextUser.id || prev.user.display_name !== nextUser.display_name) return false;
+  if (prev.workspaces.length !== nextWorkspaces.length) return false;
+  for (let i = 0; i < prev.workspaces.length; i++) {
+    const a = prev.workspaces[i]!;
+    const b = nextWorkspaces[i]!;
+    if (a.id !== b.id || a.name !== b.name || a.role !== b.role) return false;
+  }
+  return true;
+}
 
 export function App() {
   const [state, setState] = useState<State>({ status: 'loading' });
   const [signOutNotice, setSignOutNotice] = useState<string | null>(null);
   const [queryClient] = useState(() => createAppQueryClient());
-  // One router for the session; route state owns workspace/chat selection.
-  // Outbox rehydration is user-scoped, so it runs in ConversationScreen
-  // once the session identity is known rather than here.
   const [router] = useState(() => createAppRouter());
 
-  // Session generation: sign-out/account-switch retires in-flight /api/me
-  // responses so a stale success can never restore the old session UI.
-  // The single in-flight flight is shared by concurrent triggers.
   const sessionGeneration = useRef(0);
   const inflightSession = useRef<Promise<void> | null>(null);
   const inflightGeneration = useRef(0);
+  const lastSessionCheckAt = useRef(0);
 
-  const loadSession = useCallback(async () => {
-    // Coalesce concurrent triggers (focus + visibility + storage + invite):
-    // one /api/me flight serves every waiter instead of N parallel reads.
-    // A flight from a previous session generation is never joined: after a
-    // sign-out the next load always starts fresh instead of inheriting a
-    // discarded response.
+  const loadSession = useCallback(async (force = false) => {
+    if (!force && lastSessionCheckAt.current > 0 && Date.now() - lastSessionCheckAt.current < SESSION_REVALIDATE_COOLDOWN_MS) {
+      return;
+    }
     if (inflightSession.current && inflightGeneration.current === sessionGeneration.current) {
       await inflightSession.current.catch(() => undefined);
       return;
@@ -159,23 +179,24 @@ export function App() {
     const work = (async () => {
       try {
         const response = await fetch('/api/me', { credentials: 'same-origin' });
-        // A sign-out or account switch during flight invalidates this
-        // response: a stale success must never restore the old session UI.
         if (sessionGeneration.current !== generation) return;
+        lastSessionCheckAt.current = Date.now();
         if (!response.ok) {
           setState({ status: response.status === 401 ? 'signed_out' : 'unavailable' });
           return;
         }
         const body = (await response.json()) as { user: User; workspaces: WorkspaceSummary[] };
         if (sessionGeneration.current !== generation) return;
-        if (body.workspaces.length === 0) {
-          setState({ status: 'no_workspace', user: body.user });
-          return;
-        }
-        setState({
-          status: 'ready',
-          user: body.user,
-          workspaces: body.workspaces,
+        setState((prev) => {
+          if (isSameSessionState(prev, body.user, body.workspaces)) return prev;
+          if (body.workspaces.length === 0) {
+            return { status: 'no_workspace', user: body.user };
+          }
+          return {
+            status: 'ready',
+            user: body.user,
+            workspaces: body.workspaces,
+          };
         });
       } catch {
         if (sessionGeneration.current !== generation) return;
@@ -191,18 +212,18 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void loadSession();
+    void loadSession(true);
   }, [loadSession]);
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === 'otis_auth_event') {
-        void loadSession();
+        void loadSession(true);
       }
     };
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible' && (state.status === 'ready' || state.status === 'no_workspace')) {
-        void loadSession();
+        void loadSession(false);
       }
     };
     window.addEventListener('storage', onStorage);
@@ -227,7 +248,7 @@ export function App() {
       .then(async (result) => {
         if (cancelled) return;
         removeInviteParam();
-        await loadSession();
+        await loadSession(true);
         router.navigate({ to: '/', search: { workspace: result.workspace_id, chat: 'new' } });
       })
       .catch((err) => {
@@ -240,45 +261,11 @@ export function App() {
     return () => { cancelled = true; };
   }, [state.status, loadSession, router]);
 
-  if (state.status === 'loading') {
-    return (
-      <main className="otis-entry">
-        <div className="otis-entry__inner">
-          <p className="text-sm text-muted-foreground">Loading…</p>
-        </div>
-      </main>
-    );
-  }
-
-  if (state.status === 'unavailable') return <UnavailableScreen offline={deviceOffline()} onRetry={() => void loadSession()} />;
-
-  if (state.status === 'signed_out') {
-    return (
-      <SignInView
-        notice={signOutNotice}
-        onSignedIn={() => {
-          try {
-            localStorage.setItem('otis_auth_event', JSON.stringify({ type: 'sign_in', timestamp: Date.now() }));
-          } catch {
-            /* storage quota or private browsing */
-          }
-          void loadSession();
-        }}
-      />
-    );
-  }
-
-  const performSignOut = async (userId?: string) => {
-    // Invalidate private UI first: the session screen replaces everything
-    // before any network or cleanup work, so no private content lingers
-    // behind a slow sign-out. Stale session reads die on the generation.
+  const performSignOut = useCallback(async (userId?: string) => {
     sessionGeneration.current += 1;
+    lastSessionCheckAt.current = 0;
     inflightSession.current = null;
     setState({ status: 'signed_out' });
-    // Bounded server revoke through the typed client (deadline + failure
-    // log): a hung or failed revoke must neither block local cleanup nor
-    // pass silently. The sign-in screen reports the outcome truthfully, so a
-    // surviving server session on a shared device is visible, not assumed.
     const revoke = new AbortController();
     const revokeTimer = setTimeout(
       () => revoke.abort(new DOMException('Sign-out revoke timed out', 'TimeoutError')),
@@ -314,7 +301,58 @@ export function App() {
         deleteVoiceSessionsForUser(userId),
       ]);
     }
-  };
+  }, [queryClient]);
+
+  const readyUserId = state.status === 'ready' ? state.user.id : '';
+  const readyDisplayName = state.status === 'ready' ? state.user.display_name : null;
+  const readyWorkspaces = state.status === 'ready' ? state.workspaces : null;
+  const refreshSessionForced = useCallback(() => loadSession(true), [loadSession]);
+  const signOutCurrent = useCallback(() => {
+    if (readyUserId) void performSignOut(readyUserId);
+  }, [readyUserId, performSignOut]);
+
+  const sessionContextValue = useMemo(() => {
+    if (!readyUserId || !readyWorkspaces) return null;
+    const members: Record<string, string> = {};
+    if (readyDisplayName) members[readyUserId] = readyDisplayName;
+    return {
+      userId: readyUserId,
+      workspaces: readyWorkspaces.map((workspace) => ({ id: workspace.id, name: workspace.name, role: workspace.role })),
+      members,
+      onSignOut: signOutCurrent,
+      onRefreshSession: refreshSessionForced,
+    };
+  }, [readyUserId, readyDisplayName, readyWorkspaces, signOutCurrent, refreshSessionForced]);
+
+  if (state.status === 'loading') {
+    return (
+      <main className="otis-entry">
+        <div className="otis-entry__inner">
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (state.status === 'unavailable') return <UnavailableScreen offline={deviceOffline()} onRetry={() => void loadSession(true)} />;
+
+  if (state.status === 'signed_out') {
+    return (
+      <Suspense fallback={<main className="otis-entry"><div className="otis-entry__inner"><p className="text-sm text-muted-foreground">Loading…</p></div></main>}>
+        <SignInView
+          notice={signOutNotice}
+          onSignedIn={() => {
+            try {
+              localStorage.setItem('otis_auth_event', JSON.stringify({ type: 'sign_in', timestamp: Date.now() }));
+            } catch {
+              /* storage quota or private browsing */
+            }
+            void loadSession(true);
+          }}
+        />
+      </Suspense>
+    );
+  }
 
   if (state.status === 'no_workspace') {
     return (
@@ -327,19 +365,12 @@ export function App() {
         )}
         <NoWorkspaceView
           user={state.user}
-          onCreated={() => void loadSession()}
+          onCreated={() => void loadSession(true)}
           onSignOut={() => void performSignOut(state.user.id)}
         />
       </>
     );
   }
-
-  const members: Record<string, string> = {};
-  if (state.user.display_name) members[state.user.id] = state.user.display_name;
-
-  const signOut = async () => {
-    await performSignOut(state.user.id);
-  };
 
   return (
     <QueryClientProvider client={queryClient}>
@@ -353,15 +384,7 @@ export function App() {
         </Alert>
       )}
       <UpdatePrompt userId={state.user.id} />
-      <SessionContext.Provider
-        value={{
-          userId: state.user.id,
-          workspaces: state.workspaces.map((workspace) => ({ id: workspace.id, name: workspace.name, role: workspace.role })),
-          members,
-          onSignOut: signOut,
-          onRefreshSession: loadSession,
-        }}
-      >
+      <SessionContext.Provider value={sessionContextValue}>
         <RouterProvider router={router} />
       </SessionContext.Provider>
     </QueryClientProvider>

@@ -6,7 +6,6 @@ import type { WorkspaceDetailResponse } from '@otis/contracts';
 import {
   extractSessionToken,
   verifySession,
-  checkMembership,
   getWorkspace,
   validateCsrfAndOrigin,
   createWorkspace,
@@ -25,26 +24,8 @@ export async function handleGetWorkspace(
   workspaceId: string,
   requestId: string,
 ): Promise<Response> {
-  const token = extractSessionToken(request);
-  if (!token) {
-    return jsonError(401, 'unauthorized', 'Authentication session required.', requestId);
-  }
-
-  const verified = await verifySession(env.DB, token);
-  if (!verified) {
-    return jsonError(401, 'session_expired', 'Session is invalid or expired.', requestId);
-  }
-
-  // Enforce membership check; 404 for out-of-scope lookups
-  const membership = await checkMembership(env.DB, workspaceId, verified.user.id);
-  if (!membership) {
-    return jsonError(
-      404,
-      'workspace_not_found',
-      'Workspace not found or access denied.',
-      requestId,
-    );
-  }
+  const scope = await requireWorkspaceScope(request, env.DB, workspaceId, requestId);
+  if (scope instanceof Response) return scope;
 
   const workspace = await getWorkspace(env.DB, workspaceId);
   if (!workspace) {
@@ -60,7 +41,7 @@ export async function handleGetWorkspace(
     workspace: {
       id: workspace.id,
       name: workspace.name,
-      role: membership.role,
+      role: scope.membership.role,
       business_revision: workspace.business_revision,
       created_at: workspace.created_at,
     },

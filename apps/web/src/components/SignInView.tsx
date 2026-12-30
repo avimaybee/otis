@@ -8,14 +8,14 @@
 
 import { useState } from 'react';
 import { AUTH_BOUNDS } from '@otis/contracts';
-import { signInWithGoogle, getClientAuth } from '../firebase.js';
+import { signInWithGoogle, isFirebaseConfigured } from '../firebase.js';
 import { Button } from './ui/button.js';
 import { Alert, AlertDescription } from './ui/alert.js';
 
 export function SignInView({ onSignedIn, notice, inviteToken: propInviteToken }: { onSignedIn: () => void; notice?: string | null; inviteToken?: string | null }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { isConfigured } = getClientAuth();
+  const isConfigured = isFirebaseConfigured();
   const inviteToken = propInviteToken ?? (() => {
     try {
       if (typeof window === 'undefined') return null;

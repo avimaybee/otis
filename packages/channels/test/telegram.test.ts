@@ -69,7 +69,7 @@ describe('Telegram Channel Normalization & Validation', () => {
     expect(res.startCode).toBe('link_code_abcdef123');
   });
 
-  it('categorizes unsupported photo without text as unsupported_media_only', () => {
+  it('normalizes photo messages picking the largest size', () => {
     const update = {
       update_id: 1004,
       message: {
@@ -77,17 +77,21 @@ describe('Telegram Channel Normalization & Validation', () => {
         from: { id: 98765 },
         chat: { id: 98765, type: 'private' },
         date: 1700000000,
-        photo: [{ file_id: 'ph_123' }],
+        photo: [
+          { file_id: 'ph_small', width: 100, height: 100, file_size: 2000 },
+          { file_id: 'ph_large', width: 1200, height: 800, file_size: 85000 },
+        ],
       },
     };
 
     const res = normalizeTelegramUpdate(update, botId);
-    expect(res.kind).toBe('unsupported_media_only');
-    expect(res.unsupportedMediaTypes).toContain('photo');
+    expect(res.kind).toBe('photo');
+    expect(res.photo?.file_id).toBe('ph_large');
+    expect(res.unsupportedMediaTypes).toEqual([]);
     expect(res.text).toBeUndefined();
   });
 
-  it('categorizes unsupported media WITH text as unsupported_media_with_text for confirmation', () => {
+  it('normalizes supported PDF/text document messages with caption', () => {
     const update = {
       update_id: 1005,
       message: {
@@ -95,15 +99,52 @@ describe('Telegram Channel Normalization & Validation', () => {
         from: { id: 98765 },
         chat: { id: 98765, type: 'private' },
         date: 1700000000,
-        document: { file_id: 'doc_123', file_name: 'report.pdf' },
+        document: { file_id: 'doc_123', file_name: 'report.pdf', mime_type: 'application/pdf' },
+        caption: 'Contract draft for review',
+      },
+    };
+
+    const res = normalizeTelegramUpdate(update, botId);
+    expect(res.kind).toBe('document');
+    expect(res.document?.file_id).toBe('doc_123');
+    expect(res.document?.file_name).toBe('report.pdf');
+    expect(res.text).toBe('Contract draft for review');
+  });
+
+  it('categorizes unsupported media WITH text as unsupported_media_with_text for confirmation', () => {
+    const update = {
+      update_id: 1006,
+      message: {
+        message_id: 47,
+        from: { id: 98765 },
+        chat: { id: 98765, type: 'private' },
+        date: 1700000000,
+        video: { file_id: 'vid_123' },
         caption: 'Meet me at this location Friday',
       },
     };
 
     const res = normalizeTelegramUpdate(update, botId);
     expect(res.kind).toBe('unsupported_media_with_text');
-    expect(res.unsupportedMediaTypes).toContain('document');
+    expect(res.unsupportedMediaTypes).toContain('video');
     expect(res.text).toBe('Meet me at this location Friday');
+  });
+
+  it('categorizes unsupported document extensions as unsupported_media_only', () => {
+    const update = {
+      update_id: 1009,
+      message: {
+        message_id: 50,
+        from: { id: 98765 },
+        chat: { id: 98765, type: 'private' },
+        date: 1700000000,
+        document: { file_id: 'doc_exe', file_name: 'installer.exe', mime_type: 'application/octet-stream' },
+      },
+    };
+
+    const res = normalizeTelegramUpdate(update, botId);
+    expect(res.kind).toBe('unsupported_media_only');
+    expect(res.unsupportedMediaTypes).toContain('document');
   });
 
   it('rejects invalid payload or missing sender', () => {

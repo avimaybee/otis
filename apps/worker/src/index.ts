@@ -19,7 +19,7 @@ import {
   handleUpdateChat,
   handleDeleteChat,
 } from './routes/chats.js';
-import { handleGetChatDetail, handleGetMessages } from './routes/chat.js';
+import { handleGetChatDetail, handleGetChatSnapshot, handleGetMessages } from './routes/chat.js';
 import { handleExportWorkspace } from './routes/exports.js';
 import { createRecordsStream, handleGetRecords, handleSaveRecords, handleUpdateRecordsPresence } from './routes/records.js';
 import {
@@ -465,6 +465,14 @@ export class WorkspaceActor {
       const scope = await requireWorkspaceScope(request, this.env.DB, workspaceId, 'actor');
       if (scope instanceof Response) return scope;
 
+      const chatExists = await this.env.DB
+        .prepare(`SELECT 1 AS ok FROM chats WHERE id = ? AND workspace_id = ?`)
+        .bind(chatId, workspaceId)
+        .first();
+      if (!chatExists) {
+        return jsonError(404, 'not_found', 'Chat not found in this workspace.', request.headers.get('x-request-id') ?? 'actor');
+      }
+
       const afterRaw = url.searchParams.get('after');
       const after = afterRaw === null ? 0 : Number(afterRaw);
       return createActivityStream(this.env.DB, {
@@ -474,6 +482,7 @@ export class WorkspaceActor {
         sessionToken: token,
         userId: scope.user.id,
         requestId: request.headers.get('x-request-id') ?? 'actor',
+        initialVerifiedAt: Date.now(),
       });
     }
 
@@ -492,6 +501,7 @@ export class WorkspaceActor {
         sessionToken: token,
         userId: scope.user.id,
         requestId: request.headers.get('x-request-id') ?? 'actor',
+        initialVerifiedAt: Date.now(),
       });
     }
 
@@ -777,6 +787,19 @@ export default {
         }
         if (request.method === 'DELETE' && workspaceId && chatId) {
           return await handleDeleteChat(request, env, workspaceId, chatId, requestId);
+        }
+        return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
+      }
+
+      // 6b. Single-roundtrip chat snapshot route: /api/workspaces/:workspaceId/chats/:chatId/snapshot
+      const chatSnapshotMatch = url.pathname.match(
+        /^\/api\/workspaces\/([^/]+)\/chats\/([^/]+)\/snapshot$/,
+      );
+      if (chatSnapshotMatch) {
+        const workspaceId = chatSnapshotMatch[1];
+        const chatId = chatSnapshotMatch[2];
+        if (request.method === 'GET' && workspaceId && chatId) {
+          return await handleGetChatSnapshot(request, env, workspaceId, chatId, requestId);
         }
         return jsonError(405, 'method_not_allowed', 'Method not allowed.', requestId);
       }
@@ -1176,12 +1199,66 @@ export default {
       });
       return;
     }
-    await processDocumentExtractions(env).catch(() => console.error('Document extraction recovery failed.'));
-    await processDocumentRenderJobs(env, undefined, undefined, 2).catch(() => console.error('Document render recovery failed.'));
+    // Single batched preflight: skip idle maintenance subsystems so an idle
+    // 5-minute cron executes ~1 batch instead of ~25 queries across D1.
+    // Falls back gracefully if a minimal test schema omits optional tables.
+    const nowCronIso = new Date().toISOString();
+    const staleTgCutoff = new Date(Date.now() - 30_000).toISOString();
+    let runDocExtract = true;
+    let runDocRender = true;
+    let runErasureCleanup = true;
+    let runTranscription = true;
+    let runTelegramScan = true;
+    let runMemoryRefresh = true;
+    let runDailyBriefs = true;
+    let runGuardPrune = true;
+    let runRetrieval = true;
+    try {
+      const preflight = await env.DB.batch([
+        env.DB.prepare(`SELECT EXISTS (SELECT 1 FROM media_objects WHERE state = 'extracting' OR (kind = 'document' AND state = 'uploaded') LIMIT 1) AS has_work`),
+        env.DB.prepare(`SELECT EXISTS (SELECT 1 FROM document_revisions WHERE render_status IN ('pending', 'rendering') LIMIT 1) AS has_work`),
+        env.DB.prepare(`SELECT EXISTS (SELECT 1 FROM workspace_erasure_cleanups LIMIT 1) AS has_work`),
+        env.DB.prepare(`SELECT EXISTS (SELECT 1 FROM media_transcriptions WHERE route = 'groq_stt' AND state IN ('pending', 'running') LIMIT 1) AS has_work`),
+        env.DB.prepare(`SELECT EXISTS (SELECT 1 FROM outbox WHERE destination = 'telegram' AND ((status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)) OR (status = 'sending' AND last_attempt_at <= ?)) LIMIT 1) AS has_work`).bind(nowCronIso, staleTgCutoff),
+        env.DB.prepare(`SELECT EXISTS (SELECT 1 FROM memory_refresh_jobs WHERE status IN ('pending', 'running') LIMIT 1) AS has_work`),
+        env.DB.prepare(`SELECT EXISTS (SELECT 1 FROM member_settings WHERE brief_enabled = 1 AND (brief_next_due_utc IS NULL OR brief_next_due_utc <= ?) LIMIT 1) AS has_work`).bind(nowCronIso),
+        env.DB.prepare(`SELECT (EXISTS (SELECT 1 FROM acceptance_guards WHERE length(id) > 40 LIMIT 1) OR EXISTS (SELECT 1 FROM ledger_guards WHERE length(id) > 40 LIMIT 1) OR EXISTS (SELECT 1 FROM lifecycle_guards WHERE length(id) > 40 LIMIT 1)) AS has_work`),
+        env.DB.prepare(`SELECT (EXISTS (SELECT 1 FROM retrieval_sources WHERE dirty = 1 LIMIT 1) OR EXISTS (SELECT 1 FROM retrieval_vector_cleanups LIMIT 1) OR EXISTS (SELECT 1 FROM retrieval_chunks WHERE state = 'retiring' LIMIT 1)) AS has_work`),
+      ]);
+      const flag = (idx: number): boolean => Number(((preflight[idx]?.results ?? [])[0] as { has_work?: number } | undefined)?.has_work ?? 0) > 0;
+      runDocExtract = flag(0);
+      runDocRender = flag(1);
+      runErasureCleanup = flag(2);
+      runTranscription = flag(3);
+      runTelegramScan = flag(4);
+      runMemoryRefresh = flag(5);
+      runDailyBriefs = flag(6);
+      runGuardPrune = flag(7);
+      // Skip idle retrieval indexing/cleanup; still allow periodic backfill discovery.
+      runRetrieval = flag(8) || new Date().getUTCMinutes() < 5;
+    } catch {
+      // Minimal schema or transient preflight error: fall back to normal sweeps.
+      runDocExtract = true;
+      runDocRender = true;
+      runErasureCleanup = true;
+      runTranscription = true;
+      runTelegramScan = true;
+      runMemoryRefresh = true;
+      runDailyBriefs = true;
+      runGuardPrune = true;
+      runRetrieval = true;
+    }
+
+    if (runDocExtract) {
+      await processDocumentExtractions(env).catch(() => console.error('Document extraction recovery failed.'));
+    }
+    if (runDocRender) {
+      await processDocumentRenderJobs(env, undefined, undefined, 2).catch(() => console.error('Document render recovery failed.'));
+    }
     // Erasure R2 retry: workspaces whose post-commit byte cleanup left
     // leftovers recorded them in workspace_erasure_cleanups; finish them
     // here to completion instead of stranding orphan bytes.
-    if (env.STORAGE) {
+    if (runErasureCleanup && env.STORAGE) {
       await processErasureR2Cleanups(env.DB, env.STORAGE).catch(() => console.error('Erasure R2 cleanup recovery failed.'));
     }
     workerDebug('cron', 'scheduled sweep starting', {});
@@ -1191,7 +1268,7 @@ export default {
     // this bounded pass is the backstop for a workspace whose wake-up was
     // lost or whose retry window elapsed. Ready runs are dispatched by the
     // recovery sweep below in this same tick.
-    if (env.STORAGE) {
+    if (runTranscription && env.STORAGE) {
       const transport = env.TRANSCRIPTION_TEST_FETCH;
       if (env.ENVIRONMENT !== 'test' || transport) {
         try {
@@ -1249,53 +1326,63 @@ export default {
 
     // Telegram fallback: pending retries and stale sending rows a terminal
     // run left behind (the run that created them will never deliver again).
-    try {
-      const deliveryWorkspaces = await scanTelegramDue(env.DB);
-      for (const workspaceId of deliveryWorkspaces) {
-        try {
-          await deliverAndScheduleContinuation(env, workspaceId || undefined);
-        } catch (err) {
-          console.error(`scheduled Telegram delivery failed for workspace '${workspaceId}':`, err);
+    if (runTelegramScan) {
+      try {
+        const deliveryWorkspaces = await scanTelegramDue(env.DB);
+        for (const workspaceId of deliveryWorkspaces) {
+          try {
+            await deliverAndScheduleContinuation(env, workspaceId || undefined);
+          } catch (err) {
+            console.error(`scheduled Telegram delivery failed for workspace '${workspaceId}':`, err);
+          }
         }
+      } catch (err) {
+        console.error('scheduled Telegram delivery scan failed:', err);
       }
-    } catch (err) {
-      console.error('scheduled Telegram delivery scan failed:', err);
     }
 
-    try {
-      await processMemoryRefreshJobs(env.DB);
-    } catch (err) {
-      console.error('scheduled memory refresh failed:', err);
+    if (runMemoryRefresh) {
+      try {
+        await processMemoryRefreshJobs(env.DB);
+      } catch (err) {
+        console.error('scheduled memory refresh failed:', err);
+      }
     }
 
-    try {
-      await processScheduledDailyBriefs(env.DB, undefined, {
-        onActivityCommitted: (wsId, chId) => notifyActorChatActivity(env, wsId, chId),
-      });
-    } catch (err) {
-      console.error('scheduled daily brief sweep failed:', err);
+    if (runDailyBriefs) {
+      try {
+        await processScheduledDailyBriefs(env.DB, undefined, {
+          onActivityCommitted: (wsId, chId) => notifyActorChatActivity(env, wsId, chId),
+        });
+      } catch (err) {
+        console.error('scheduled daily brief sweep failed:', err);
+      }
     }
 
     // The dedicated minute pass owns reminders; don't repeat their reads
     // and deliveries inside the already busy maintenance invocation.
 
     // Housekeeping: bounded prune of legacy guard rows left by earlier migrations
-    try {
-      await env.DB.batch([
-        env.DB.prepare(`DELETE FROM acceptance_guards WHERE id IN (SELECT id FROM acceptance_guards WHERE length(id) > 40 LIMIT 500)`),
-        env.DB.prepare(`DELETE FROM ledger_guards WHERE id IN (SELECT id FROM ledger_guards WHERE length(id) > 40 LIMIT 500)`),
-        env.DB.prepare(`DELETE FROM lifecycle_guards WHERE id IN (SELECT id FROM lifecycle_guards WHERE length(id) > 40 LIMIT 500)`),
-      ]);
-    } catch {
-      // Best-effort legacy cleanup
+    if (runGuardPrune) {
+      try {
+        await env.DB.batch([
+          env.DB.prepare(`DELETE FROM acceptance_guards WHERE id IN (SELECT id FROM acceptance_guards WHERE length(id) > 40 LIMIT 500)`),
+          env.DB.prepare(`DELETE FROM ledger_guards WHERE id IN (SELECT id FROM ledger_guards WHERE length(id) > 40 LIMIT 500)`),
+          env.DB.prepare(`DELETE FROM lifecycle_guards WHERE id IN (SELECT id FROM lifecycle_guards WHERE length(id) > 40 LIMIT 500)`),
+        ]);
+      } catch {
+        // Best-effort legacy cleanup
+      }
     }
 
-    try {
-      await backfillRetrievalSources(env.DB, { limitPerKind: 4 });
-      await processRetrievalIndexing(env, { sourceLimit: 8 });
-      await processRetrievalVectorCleanups(env);
-    } catch (err) {
-      console.error('scheduled retrieval indexing failed:', err);
+    if (runRetrieval) {
+      try {
+        await backfillRetrievalSources(env.DB, { limitPerKind: 4 });
+        await processRetrievalIndexing(env, { sourceLimit: 8 });
+        await processRetrievalVectorCleanups(env);
+      } catch (err) {
+        console.error('scheduled retrieval indexing failed:', err);
+      }
     }
 
     // Retention: accepted audio expires after 14 days; abandoned quarantine

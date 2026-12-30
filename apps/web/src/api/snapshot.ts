@@ -83,15 +83,48 @@ export async function fetchChatSnapshot(
   signal?: AbortSignal,
   onPrimary?: (primary: ChatPrimary) => void,
 ): Promise<ChatSnapshot> {
-  // Independent reads start together: the primary transcript (detail +
-  // messages) and the secondary metadata (activity + questions) no longer
-  // waterfall. The primary still paints through the caller's local state the
-  // moment its two reads resolve, without waiting for metadata; runs fetch
-  // as soon as message IDs are known without waiting for metadata either.
-  // Nothing here touches the query cache: cache writes stay exclusively with
-  // the single TanStack return below plus the existing live updaters
-  // (acceptance, activity, refresh), so a late or aborted primary can never
-  // overwrite live-patched cache state the way a seeded write could.
+  if (signal?.aborted) throw signal.reason;
+  // Prefer the single-roundtrip /snapshot endpoint (1 HTTP RTT, 1 auth check).
+  // Fall back to the legacy multi-request path only when a mock/older server
+  // does not implement the /snapshot endpoint.
+  if (typeof api.chatSnapshot === 'function') {
+    try {
+      const combined = await api.chatSnapshot(workspaceId, chatId, signal);
+      if (signal?.aborted) throw signal.reason;
+      if (combined && combined.detail && Array.isArray(combined.messages)) {
+        const primary: ChatPrimary = {
+          detail: combined.detail,
+          messages: mergeMessages([], combined.messages),
+          older: combined.next_before_sequence,
+        };
+        onPrimary?.(primary);
+        const runData = Array.isArray(combined.runs) ? combined.runs : [];
+        const activities = [...new Map(
+          [...(combined.activities ?? []), ...runData.flatMap(run => run.activities)].map(activity => [activity.id, activity]),
+        ).values()].sort((left, right) => left.cursor - right.cursor);
+        return {
+          detail: primary.detail,
+          messages: primary.messages,
+          older: primary.older,
+          runs: Object.fromEntries(runData.map(run => [run.run.id, run])),
+          activities,
+          questions: combined.clarifications ?? [],
+          questionsFailed: false,
+          cursor: combined.latest_cursor ?? 0,
+        };
+      }
+    } catch (err) {
+      if (signal?.aborted) throw signal.reason;
+      if (isAuthFailure(err)) throw err;
+      // Only fall through if the endpoint itself is unimplemented (missing route
+      // or mock error); a genuine deleted-chat 404 propagates immediately.
+      if (err instanceof ApiError && err.status === 404 && !/api endpoint not found/i.test(err.message)) {
+        throw err;
+      }
+    }
+  }
+
+  // Fallback multi-request path (older workers / unit test harnesses).
   const primaryPromise = fetchChatPrimary(workspaceId, chatId, signal);
   const activityPromise = api.activity(workspaceId, chatId, 0, signal);
   const questionsPromise = api.clarifications(workspaceId, chatId, signal);
@@ -145,7 +178,7 @@ export async function fetchChatSnapshot(
     try {
       runData = (await api.runs(workspaceId, runIds, signal)).runs;
     } catch (err) {
-      if (signal?.aborted) throw err;
+      if (signal?.aborted) throw signal.reason;
       if (isAuthFailure(err)) throw err;
       debugLog('chat', 'batched run details unavailable; rendering without them', {
         chatId, status: err instanceof ApiError ? err.status : null,

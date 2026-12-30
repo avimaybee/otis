@@ -5,10 +5,9 @@
  */
 
 import {
-  extractSessionToken,
   validateCsrfAndOrigin,
-  buildWorkspaceContext,
 } from '@otis/identity';
+import { requireWorkspaceScope } from './scope.js';
 import type { Env } from '../index.js';
 import { publishDispatchHint } from '../dispatchHint.js';
 import { jsonError, jsonSuccess } from '../middleware/errors.js';
@@ -43,48 +42,9 @@ async function authenticateWorkspaceMember(
   workspaceId: string,
   requestId: string,
 ) {
-  const token = extractSessionToken(request);
-  if (!token) {
-    return { error: jsonError(401, 'unauthorized', 'Session token missing or expired.', requestId) };
-  }
-
-  // Derive hash of the session token
-  const tokenHash = await (async (t: string) => {
-    const encoder = new TextEncoder();
-    const data = encoder.encode(t);
-    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-    return Array.from(new Uint8Array(hashBuffer))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  })(token);
-
-  const now = new Date().toISOString();
-  const session = await env.DB
-    .prepare(
-      `SELECT user_id, expires_at, revoked_at FROM sessions WHERE token_hash = ?`
-    )
-    .bind(tokenHash)
-    .first<Record<string, unknown>>();
-
-  if (!session || session['revoked_at'] || String(session['expires_at']) <= now) {
-    return { error: jsonError(401, 'unauthorized', 'Invalid or expired session.', requestId) };
-  }
-
-  const userId = String(session['user_id']);
-  const expectedUserId = request.headers.get('x-expected-user-id');
-  if (expectedUserId && expectedUserId !== userId) {
-    return { error: jsonError(403, 'session_mismatch', 'Authenticated session does not match expected user.', requestId) };
-  }
-  try {
-    const context = await buildWorkspaceContext(env.DB, {
-      workspaceId,
-      userId,
-      requestId,
-    });
-    return { userId, context };
-  } catch {
-    return { error: jsonError(404, 'not_found', 'Workspace not found or access denied.', requestId) };
-  }
+  const scope = await requireWorkspaceScope(request, env.DB, workspaceId, requestId);
+  if (scope instanceof Response) return { error: scope };
+  return { userId: scope.user.id };
 }
 
 /**
@@ -328,22 +288,22 @@ export async function handleCreateMessage(
     const parsed = parseCommandText(body.text ?? '', 'web');
     const active = await env.DB.prepare(`SELECT id FROM agent_runs WHERE workspace_id = ? AND chat_id = ? AND executor_kind = 'agent' AND status IN ('running', 'queued') AND COALESCE(json_extract(agent_progress_json, '$.phase'), '') <> 'completed' ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, created_at DESC LIMIT 1`).bind(workspaceId, chatId).first<{ id: string }>();
     // Device timezone telemetry: records the sender's interpretation zone
-    // for relative dates. Best-effort and independent of acceptance — a
-    // missing column or write failure must never sink the message.
+    // for relative dates. Non-blocking when ExecutionContext is available.
     if (typeof body.timezone === 'string' && body.timezone) {
       const zone = body.timezone;
       const zoneNow = new Date().toISOString();
-      try {
-        await env.DB.prepare(
-          `INSERT INTO member_settings (workspace_id, user_id, brief_enabled, brief_channel, preferred_language, interpretation_timezone, created_at, updated_at)
-           VALUES (?, ?, 0, 'web', 'en', ?, ?, ?)
-           ON CONFLICT (workspace_id, user_id) DO UPDATE SET
-             interpretation_timezone = excluded.interpretation_timezone,
-             updated_at = excluded.updated_at
-           WHERE member_settings.interpretation_timezone IS NOT excluded.interpretation_timezone`,
-        ).bind(workspaceId, auth.userId, zone, zoneNow, zoneNow).run();
-      } catch {
-        /* Telemetry only; acceptance below is authoritative. */
+      const zoneWork = env.DB.prepare(
+        `INSERT INTO member_settings (workspace_id, user_id, brief_enabled, brief_channel, preferred_language, interpretation_timezone, created_at, updated_at)
+         VALUES (?, ?, 0, 'web', 'en', ?, ?, ?)
+         ON CONFLICT (workspace_id, user_id) DO UPDATE SET
+           interpretation_timezone = excluded.interpretation_timezone,
+           updated_at = excluded.updated_at
+         WHERE member_settings.interpretation_timezone IS NOT excluded.interpretation_timezone`,
+      ).bind(workspaceId, auth.userId, zone, zoneNow, zoneNow).run().catch(() => undefined);
+      if (ctx) {
+        ctx.waitUntil(zoneWork);
+      } else {
+        await zoneWork;
       }
     }
     const result = await acceptWebMessage(env.DB, {

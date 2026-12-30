@@ -653,9 +653,10 @@ describe('targeted hydration scales with touched rows, not workspace size', () =
     // Same touched rows, same statements: hydration does not grow with the
     // workspace. Field writes load entity + requested fields only.
     expect(largeCounted.counts()).toEqual(smallCounted.counts());
-    // Structural proof: one read batch (fields, contact and redirect hints)
+    // Structural proof: one pre-read batch (receipt + workspace + source),
+    // one hydration read batch (fields, contact and redirect hints),
     // plus one commit batch (+1 batched retrieval_sources dirty upsert), independent of workspace size.
-    expect(smallCounted.counts()).toEqual({ prepares: 17, batches: 2 });
+    expect(smallCounted.counts()).toEqual({ prepares: 17, batches: 3 });
 
     const explainCases: { sql: string; binds: string[] }[] = [
       {

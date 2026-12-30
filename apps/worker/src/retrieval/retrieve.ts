@@ -62,6 +62,8 @@ export interface RetrieveSourcesOptions {
   vectorCache?: Map<string, number[]>;
   budgetMs?: number;
   fetchFn?: RetrievalFetchFn;
+  /** Skip redundant requireMembership when caller already verified active membership in this turn. */
+  membershipVerified?: boolean;
 }
 
 const DEFAULT_KINDS: RetrievalSourceKind[] = [
@@ -101,7 +103,9 @@ export async function retrieveWorkspaceSources(
   const kinds = opts.kinds && opts.kinds.length > 0 ? opts.kinds : DEFAULT_KINDS;
   const kindSet = new Set<RetrievalSourceKind>(kinds);
 
-  await requireMembership(env.DB, opts.workspaceId, opts.actorUserId);
+  if (!opts.membershipVerified) {
+    await requireMembership(env.DB, opts.workspaceId, opts.actorUserId);
+  }
 
   if (!trimmedQuery) {
     return {

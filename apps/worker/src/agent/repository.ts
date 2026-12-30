@@ -1,7 +1,7 @@
 import { isExplicitMergeIntent } from '@otis/agent';
 import { readFollowUps } from '../entities/followups.js';
 import { listMembers } from '@otis/identity';
-import { normalizeName, levenshteinDistance } from '@otis/ledger';
+import { findDuplicateCandidates } from '../routes/duplicates.js';
 import { unifiedWorkspaceSearch } from '../unifiedSearch.js';
 import { extractQueryTerms, retrieveWorkspaceSources, type RetrievalEnv } from '../retrieval/index.js';
 /**
@@ -671,6 +671,7 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
             kinds: ['entity'],
             limit: 15,
             vectorCache: params.vectorCache,
+            membershipVerified: true,
           },
         ).catch(() => null);
         for (const hit of sem?.items ?? []) {
@@ -1132,62 +1133,14 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
         };
       }
       if (qArgs.resource === 'duplicates') {
-        const { results: allEntities } = await db
-          .prepare(
-            `SELECT id, name, kind, status,
-                    (SELECT value_text FROM entity_state s WHERE s.workspace_id = entities.workspace_id AND s.entity_id = entities.id AND s.field_name = 'company' AND s.state = 'clear') AS company
-             FROM entities
-             WHERE workspace_id = ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM entity_redirects redirect
-                 WHERE redirect.workspace_id = entities.workspace_id
-                   AND redirect.source_entity_id = entities.id
-               )
-             ORDER BY name ASC LIMIT 100`,
-          )
-          .bind(workspaceId)
-          .all<{ id: string; name: string; kind?: string | null; status?: string | null; company?: string | null }>();
-
-        const candidates: Array<{
-          entity_a: { id: string; name: string; kind?: string | null; status?: string | null; company?: string | null };
-          entity_b: { id: string; name: string; kind?: string | null; status?: string | null; company?: string | null };
-          similarity: number;
-          reason: string;
-        }> = [];
-
-        const ents = allEntities ?? [];
-        for (let i = 0; i < ents.length; i++) {
-          for (let j = i + 1; j < ents.length; j++) {
-            const ea = ents[i]!;
-            const eb = ents[j]!;
-            const normA = normalizeName(ea.name);
-            const normB = normalizeName(eb.name);
-            if (!normA || !normB) continue;
-
-            const maxLen = Math.max(normA.length, normB.length);
-            const dist = levenshteinDistance(normA, normB);
-            const score = 1 - dist / maxLen;
-
-            const isSubstring = (normA.length >= 3 && normB.includes(normA)) || (normB.length >= 3 && normA.includes(normB));
-
-            if (score >= 0.75 || (isSubstring && Math.abs(normA.length - normB.length) <= 5)) {
-              candidates.push({
-                entity_a: { id: ea.id, name: ea.name, kind: ea.kind, status: ea.status, company: ea.company },
-                entity_b: { id: eb.id, name: eb.name, kind: eb.kind, status: eb.status, company: eb.company },
-                similarity: Math.round(Math.max(score, isSubstring ? 0.8 : 0) * 100) / 100,
-                reason: score >= 0.9 ? 'Nearly identical names' : isSubstring ? 'Name variation or suffix' : 'Similar spelling',
-              });
-            }
-          }
-        }
-
+        const result = await findDuplicateCandidates(db, workspaceId, {
+          focusEntityId: qArgs.filters?.entity_id ?? qArgs.entity_id ?? null,
+          limit: Math.min(Math.max(1, qArgs.limit ?? 20), 50),
+        });
         return {
           status: 'applied',
           action_id: actionId,
-          data: {
-            candidates: candidates.slice(0, 20),
-            total_candidates: candidates.length,
-          },
+          data: result,
         };
       }
       const limit = qArgs.limit || 25;
@@ -1745,6 +1698,7 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
             kinds: ['memory'],
             limit,
             vectorCache: params.vectorCache,
+            membershipVerified: true,
           },
         ).catch(() => null);
         if (sem) {
@@ -2350,6 +2304,7 @@ export async function executeAgentTool(params: ExecuteAgentToolParams): Promise<
             kinds: ['entity'],
             limit: 10,
             vectorCache: params.vectorCache,
+            membershipVerified: true,
           },
         ).catch(() => null);
         const seenIds = new Set(candidateEntities.map((r) => r.id));

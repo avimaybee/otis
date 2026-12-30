@@ -26,7 +26,7 @@ import {
 } from '../src/api/outbox.js';
 import { listVoiceSessions, resetVoiceSessionsForTests } from '../src/api/voiceSessions.js';
 import type { VoiceMediaRecorder, VoiceRecorderEnvironment } from '../src/hooks/useVoiceRecorder.js';
-import { api } from '../src/api/client.js';
+import { api, ApiError } from '../src/api/client.js';
 import { mountRoute } from './route.js';
 import * as stream from '../src/hooks/useActivityStream.js';
 
@@ -423,6 +423,7 @@ const voiceModel: ModelOption = {
 };
 
 function mockConversation(chats: Chat[]) {
+  vi.spyOn(api, 'chatSnapshot').mockRejectedValue(new ApiError(404, 'not_found', 'API endpoint not found.'));
   vi.spyOn(api, 'listChats').mockResolvedValue({ chats });
   vi.spyOn(api, 'commands').mockResolvedValue({ surface: 'web', commands: [] });
   vi.spyOn(api, 'models').mockResolvedValue({ models: [voiceModel], current_command_key: 'mimo-25', default_command_key: 'mimo-25' });

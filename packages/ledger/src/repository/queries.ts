@@ -1252,3 +1252,285 @@ export async function getRecordsProjectionState(
   };
   return { state, coverage };
 }
+
+function emptyProjectionState(): LedgerProjectionState {
+  return {
+    entities: new Map(),
+    aliases: new Map(),
+    fields: new Map(),
+    interactions: new Map(),
+    tasks: new Map(),
+    drafts: new Map(),
+    memoryEntries: new Map(),
+    memorySuppressions: new Map(),
+  };
+}
+
+function emptyCoverage(createScope?: 'all' | 'none'): ProjectionCoverage {
+  return {
+    ...(createScope ? { createScope } : {}),
+    entities: new Set(),
+    aliases: new Set(),
+    fields: new Set(),
+    interactions: new Set(),
+    tasks: new Set(),
+    drafts: new Set(),
+    memoryEntries: new Set(),
+    memorySuppressions: new Set(),
+  };
+}
+
+function mapTaskRow(r: Record<string, unknown>): Task {
+  return {
+    id: String(r['id']),
+    workspace_id: String(r['workspace_id']),
+    entity_id: r['entity_id'] ? String(r['entity_id']) : null,
+    title: String(r['title']),
+    assignee_user_id: r['assignee_user_id'] ? String(r['assignee_user_id']) : null,
+    status: r['status'] as Task['status'],
+    due_kind: (r['due_kind'] as Task['due_kind']) || null,
+    due_local_date: r['due_local_date'] ? String(r['due_local_date']) : null,
+    due_instant: r['due_instant'] ? String(r['due_instant']) : null,
+    due_timezone: r['due_timezone'] ? String(r['due_timezone']) : null,
+    snooze_until: r['snooze_until'] ? String(r['snooze_until']) : null,
+    explicit_no_deadline: Number(r['explicit_no_deadline'] ?? 0) === 1,
+    is_promise: Number(r['is_promise'] ?? 0) === 1,
+    source_event_id: String(r['source_event_id']),
+    revision: Number(r['revision']),
+    created_at: String(r['created_at']),
+    updated_at: String(r['updated_at']),
+  };
+}
+
+function mapDraftRow(r: Record<string, unknown>): DraftProjection {
+  return {
+    id: String(r['id']),
+    workspace_id: String(r['workspace_id']),
+    entity_id: r['entity_id'] ? String(r['entity_id']) : null,
+    channel: r['channel'] as DraftProjection['channel'],
+    recipient_address: r['recipient_address'] ? String(r['recipient_address']) : null,
+    content_text: String(r['content_text']),
+    status: r['status'] as DraftProjection['status'],
+    source_event_id: String(r['source_event_id']),
+    revision: Number(r['revision']),
+    created_at: String(r['created_at']),
+    updated_at: String(r['updated_at']),
+  };
+}
+
+function mapMemoryRow(r: Record<string, unknown>): MemoryEntry {
+  return {
+    id: String(r['id']),
+    workspace_id: String(r['workspace_id']),
+    scope: r['scope'] as MemoryEntry['scope'],
+    subject_id: r['subject_id'] ? String(r['subject_id']) : null,
+    category: r['category'] as MemoryEntry['category'],
+    content: String(r['content']),
+    status: r['status'] as MemoryEntry['status'],
+    provenance: r['provenance'] as MemoryEntry['provenance'],
+    source_event_id: r['source_event_id'] ? String(r['source_event_id']) : null,
+    source_message_id: r['source_message_id'] ? String(r['source_message_id']) : null,
+    author_user_id: r['author_user_id'] ? String(r['author_user_id']) : null,
+    observed_at: String(r['observed_at']),
+    created_at: String(r['created_at']),
+    superseding_event_id: r['superseding_event_id'] ? String(r['superseding_event_id']) : null,
+    business_revision: Number(r['business_revision']),
+  };
+}
+
+/** O(1) targeted hydration for create_task: 0 D1 reads. */
+export function getCreateTaskProjectionState(): { state: LedgerProjectionState; coverage: ProjectionCoverage } {
+  return {
+    state: emptyProjectionState(),
+    coverage: emptyCoverage('all'),
+  };
+}
+
+/** O(1) targeted hydration for update_task: 1 PK lookup on tasks. */
+export async function getUpdateTaskProjectionState(
+  db: D1Database,
+  workspaceId: string,
+  taskId: string,
+): Promise<{ state: LedgerProjectionState; coverage: ProjectionCoverage }> {
+  const state = emptyProjectionState();
+  const coverage = emptyCoverage();
+  const row = await db
+    .prepare(
+      `SELECT id, workspace_id, entity_id, title, assignee_user_id, status, due_kind,
+              due_local_date, due_instant, due_timezone, snooze_until, explicit_no_deadline,
+              is_promise, source_event_id, revision, created_at, updated_at
+       FROM tasks WHERE workspace_id = ? AND id = ?`,
+    )
+    .bind(workspaceId, taskId)
+    .first<Record<string, unknown>>();
+  if (row) {
+    const task = mapTaskRow(row);
+    state.tasks.set(task.id, task);
+    (coverage.tasks as Set<string>).add(task.id);
+  }
+  return { state, coverage };
+}
+
+/** O(1) targeted hydration for record_draft and mark_message_sent. */
+export async function getDraftProjectionState(
+  db: D1Database,
+  workspaceId: string,
+  draftId: string | null,
+  allowCreate: boolean,
+): Promise<{ state: LedgerProjectionState; coverage: ProjectionCoverage }> {
+  const state = emptyProjectionState();
+  const coverage = emptyCoverage(allowCreate ? 'all' : undefined);
+  if (!draftId) return { state, coverage };
+  const row = await db
+    .prepare(
+      `SELECT id, workspace_id, entity_id, channel, recipient_address, content_text,
+              status, source_event_id, revision, created_at, updated_at
+       FROM draft_projections WHERE workspace_id = ? AND id = ?`,
+    )
+    .bind(workspaceId, draftId)
+    .first<Record<string, unknown>>();
+  if (row) {
+    const draft = mapDraftRow(row);
+    state.drafts.set(draft.id, draft);
+    (coverage.drafts as Set<string>).add(draft.id);
+  }
+  return { state, coverage };
+}
+
+/** O(1) targeted hydration for remember_context: at most 1 db.batch. */
+export async function getRememberContextProjectionState(
+  db: D1Database,
+  workspaceId: string,
+  params: { scope?: string; subjectId?: string | null; supersedesMemoryId?: string | null },
+): Promise<{ state: LedgerProjectionState; coverage: ProjectionCoverage }> {
+  const state = emptyProjectionState();
+  const coverage = emptyCoverage('all');
+  const entityId = params.scope === 'entity' && typeof params.subjectId === 'string' && params.subjectId.trim()
+    ? params.subjectId.trim()
+    : null;
+  const supersedesId = typeof params.supersedesMemoryId === 'string' && params.supersedesMemoryId.trim()
+    ? params.supersedesMemoryId.trim()
+    : null;
+  if (!entityId && !supersedesId) return { state, coverage };
+
+  const stmts: D1PreparedStatement[] = [];
+  let entityIdx = -1;
+  let memIdx = -1;
+  if (entityId) {
+    entityIdx = stmts.length;
+    stmts.push(
+      db.prepare(`SELECT ${ENTITY_COLUMNS} FROM entities WHERE workspace_id = ? AND id = ?`).bind(workspaceId, entityId),
+    );
+  }
+  if (supersedesId) {
+    memIdx = stmts.length;
+    stmts.push(
+      db.prepare(
+        `SELECT id, workspace_id, scope, subject_id, category, content, status, provenance,
+                source_event_id, source_message_id, author_user_id, observed_at, created_at,
+                superseding_event_id, business_revision
+         FROM memory_entries WHERE workspace_id = ? AND id = ?`,
+      ).bind(workspaceId, supersedesId),
+    );
+  }
+  try {
+    const results = await db.batch(stmts);
+    if (entityIdx >= 0) {
+      for (const r of ((results[entityIdx] as unknown as { results?: Record<string, unknown>[] }).results ?? [])) {
+        const e = mapEntityRow(r);
+        state.entities.set(e.id, e);
+        (coverage.entities as Set<string>).add(e.id);
+      }
+    }
+    if (memIdx >= 0) {
+      for (const r of ((results[memIdx] as unknown as { results?: Record<string, unknown>[] }).results ?? [])) {
+        const m = mapMemoryRow(r);
+        state.memoryEntries.set(m.id, m);
+        (coverage.memoryEntries as Set<string>).add(m.id);
+      }
+    }
+  } catch (err) {
+    if (!String(err).includes('no such table')) throw err;
+  }
+  return { state, coverage };
+}
+
+/** O(1) targeted hydration for forget_memory: 1 PK lookup on memory_entries. */
+export async function getForgetMemoryProjectionState(
+  db: D1Database,
+  workspaceId: string,
+  memoryId: string,
+): Promise<{ state: LedgerProjectionState; coverage: ProjectionCoverage }> {
+  const state = emptyProjectionState();
+  const coverage = emptyCoverage('all');
+  try {
+    const row = await db
+      .prepare(
+        `SELECT id, workspace_id, scope, subject_id, category, content, status, provenance,
+                source_event_id, source_message_id, author_user_id, observed_at, created_at,
+                superseding_event_id, business_revision
+         FROM memory_entries WHERE workspace_id = ? AND id = ?`,
+      )
+      .bind(workspaceId, memoryId)
+      .first<Record<string, unknown>>();
+    if (row) {
+      const m = mapMemoryRow(row);
+      state.memoryEntries.set(m.id, m);
+      (coverage.memoryEntries as Set<string>).add(m.id);
+    }
+  } catch (err) {
+    if (!String(err).includes('no such table')) throw err;
+  }
+  return { state, coverage };
+}
+
+/** Targeted hydration for create_entity: loads only entities for duplicate check. */
+export async function getCreateEntityProjectionState(
+  db: D1Database,
+  workspaceId: string,
+): Promise<{ state: LedgerProjectionState; coverage: ProjectionCoverage }> {
+  const state = emptyProjectionState();
+  const coverage = emptyCoverage('all');
+  const res = await db
+    .prepare(`SELECT ${ENTITY_COLUMNS} FROM entities WHERE workspace_id = ?`)
+    .bind(workspaceId)
+    .all<Record<string, unknown>>();
+  for (const r of res.results ?? []) {
+    const e = mapEntityRow(r);
+    state.entities.set(e.id, e);
+    (coverage.entities as Set<string>).add(e.id);
+  }
+  return { state, coverage };
+}
+
+/** O(1) targeted hydration for rename_entity and add_alias: 1 db.batch. */
+export async function getRenameEntityProjectionState(
+  db: D1Database,
+  workspaceId: string,
+  entityId: string,
+  candidateAlias: string,
+): Promise<{ state: LedgerProjectionState; coverage: ProjectionCoverage }> {
+  const state = emptyProjectionState();
+  const coverage = emptyCoverage('all');
+  const lowered = candidateAlias.trim().toLowerCase();
+  const results = await db.batch([
+    db.prepare(`SELECT ${ENTITY_COLUMNS} FROM entities WHERE workspace_id = ? AND id = ?`).bind(workspaceId, entityId),
+    lowered
+      ? db
+          .prepare(`SELECT ${ALIAS_COLUMNS} FROM entity_aliases WHERE workspace_id = ? AND LOWER(alias) = ?`)
+          .bind(workspaceId, lowered)
+      : db.prepare(`SELECT ${ALIAS_COLUMNS} FROM entity_aliases WHERE 1 = 0`),
+  ]);
+  for (const r of ((results[0] as unknown as { results?: Record<string, unknown>[] }).results ?? [])) {
+    const e = mapEntityRow(r);
+    state.entities.set(e.id, e);
+    (coverage.entities as Set<string>).add(e.id);
+  }
+  for (const r of ((results[1] as unknown as { results?: Record<string, unknown>[] }).results ?? [])) {
+    const a = mapAliasRow(r);
+    const key = `${a.workspace_id}:${a.alias.toLowerCase()}`;
+    state.aliases.set(key, a);
+    (coverage.aliases as Set<string>).add(key);
+  }
+  return { state, coverage };
+}

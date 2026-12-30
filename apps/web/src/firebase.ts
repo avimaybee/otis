@@ -1,11 +1,5 @@
-import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import {
-  getAuth,
-  GoogleAuthProvider,
-  signInWithPopup,
-  signOut as firebaseSignOut,
-  type Auth,
-} from 'firebase/auth';
+import type { FirebaseApp } from 'firebase/app';
+import type { Auth } from 'firebase/auth';
 
 export interface ClientAuthConfig {
   isConfigured: boolean;
@@ -13,13 +7,29 @@ export interface ClientAuthConfig {
   auth: Auth | null;
 }
 
-export function getClientAuth(): ClientAuthConfig {
+/**
+ * Synchronous env check with zero Firebase SDK import cost, so signed-in
+ * users never download the ~115 kB Firebase Auth SDK.
+ */
+export function isFirebaseConfigured(): boolean {
+  return Boolean(import.meta.env.VITE_FIREBASE_API_KEY && import.meta.env.VITE_FIREBASE_PROJECT_ID);
+}
+
+/**
+ * Lazily loads the Firebase App + Auth SDKs on demand.
+ */
+export async function getClientAuth(): Promise<ClientAuthConfig> {
   const apiKey = import.meta.env.VITE_FIREBASE_API_KEY;
   const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID;
 
   if (!apiKey || !projectId) {
     return { isConfigured: false, app: null, auth: null };
   }
+
+  const [{ initializeApp, getApps }, { getAuth }] = await Promise.all([
+    import('firebase/app'),
+    import('firebase/auth'),
+  ]);
 
   const app =
     getApps().length === 0
@@ -37,10 +47,13 @@ export function getClientAuth(): ClientAuthConfig {
 }
 
 /**
- * Triggers Google Sign-in popup using Firebase Auth SDK and returns the ID token.
+ * Triggers Google Sign-in popup using dynamically loaded Firebase Auth SDK and returns the ID token.
  */
 export async function signInWithGoogle(): Promise<string> {
-  const { auth, isConfigured } = getClientAuth();
+  const [{ auth, isConfigured }, { GoogleAuthProvider, signInWithPopup }] = await Promise.all([
+    getClientAuth(),
+    import('firebase/auth'),
+  ]);
   if (!isConfigured || !auth) {
     throw new Error(
       'Firebase is not configured. Set VITE_FIREBASE_API_KEY and VITE_FIREBASE_PROJECT_ID in .env.',
@@ -55,10 +68,14 @@ export async function signInWithGoogle(): Promise<string> {
 }
 
 /**
- * Signs out from Firebase client SDK.
+ * Signs out from Firebase client SDK (only loads SDK when configured).
  */
 export async function clientSignOut(): Promise<void> {
-  const { auth, isConfigured } = getClientAuth();
+  if (!isFirebaseConfigured()) return;
+  const [{ auth, isConfigured }, { signOut: firebaseSignOut }] = await Promise.all([
+    getClientAuth(),
+    import('firebase/auth'),
+  ]);
   if (isConfigured && auth) {
     await firebaseSignOut(auth);
   }

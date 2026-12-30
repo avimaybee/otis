@@ -7,6 +7,7 @@
 import {
   normalizeTelegramUpdate,
   type NormalizedTelegramUpdate,
+  type TelegramReplyMarkup,
 } from '@otis/channels';
 import { DEFAULT_CHAT_MODEL } from '@otis/contracts';
 import { parseCommandText } from '@otis/commands';
@@ -24,6 +25,11 @@ import {
   TelegramVoiceError,
   type TelegramFileFetch,
 } from '../media/telegramVoice.js';
+import {
+  acceptTelegramDocumentMessage,
+  acceptTelegramPhotoMessage,
+  TelegramMediaError,
+} from '../media/telegramMedia.js';
 
 export interface TelegramInboundResult {
   status:
@@ -85,6 +91,7 @@ async function replyTelegramAdmin(
     persistedPayload: string;
     now: string;
     text: string;
+    replyMarkup?: TelegramReplyMarkup | null;
     resultStatus: TelegramInboundResult['status'];
     reason?: string;
   },
@@ -101,6 +108,7 @@ async function replyTelegramAdmin(
       kind: 'admin',
       key: minId,
       text: input.text,
+      replyMarkup: input.replyMarkup ?? null,
       target: {
         botInstallationId: input.botInstallationId,
         telegramUserId: input.telegramUserId,
@@ -132,7 +140,7 @@ async function replyTelegramAdmin(
   if (!input.workspaceId && options?.adminTransport && options.botToken) {
     // One bounded best-effort attempt; the outcome is not recorded as
     // delivered anywhere and never retried automatically.
-    await sendTelegramText(options.botToken, input.telegramChatId, input.text, undefined, options.adminTransport);
+    await sendTelegramText(options.botToken, input.telegramChatId, input.text, input.replyMarkup ?? undefined, options.adminTransport);
   }
   return {
     status: input.resultStatus,
@@ -645,6 +653,10 @@ export async function acceptTelegramInbound(
     /** Bounded Telegram file transport; tests inject a fake, production passes global fetch. */
     fileTransport?: TelegramFileFetch;
     platformKeys?: PlatformKeys;
+    /** Optional ExecutionContext waitUntil hook for best-effort side effects like arrival reactions. */
+    waitUntil?: (promise: Promise<unknown>) => void;
+    /** Optional queue binding for background PDF extraction. */
+    dispatchQueue?: Queue;
   },
 ): Promise<TelegramInboundResult> {
   let normalized: NormalizedTelegramUpdate;
@@ -1123,20 +1135,23 @@ export async function acceptTelegramInbound(
     }
 
     // Bare /start from an unlinked account
-    const minId = `min_${crypto.randomUUID()}`;
-    await db
-      .prepare(
-        `INSERT INTO messages_in (id, workspace_id, user_id, channel, external_id, payload_fingerprint, raw_payload, status, acceptance_sequence, chat_id, error_message, created_at, updated_at)
-         VALUES (?, NULL, NULL, 'telegram', ?, ?, ?, 'unrouted', NULL, NULL, 'Unlinked Telegram account', ?, ?)`
-      )
-      .bind(minId, normalized.externalId, fingerprint, persistedPayload, now, now)
-      .run();
-
-    return {
-      status: 'unrouted',
+    return await replyTelegramAdmin(db, {
+      workspaceId: null,
+      userId: null,
+      chatId: null,
+      storeStatus: 'unrouted',
+      errorMessage: 'Unlinked Telegram account',
+      botInstallationId: normalized.botInstallationId,
+      telegramUserId: normalized.telegramUserId,
+      telegramChatId: normalized.telegramChatId,
+      externalId: normalized.externalId,
+      fingerprint,
+      persistedPayload,
+      now,
+      text: 'Welcome to Otis! Open Otis → Settings → Connect Telegram to get your link code, then send /start <code> here.',
+      resultStatus: 'unrouted',
       reason: 'Unlinked Telegram account',
-      message_in_id: minId,
-    };
+    }, options);
   }
 
   // 3. Resolve linked Otis user for conversational messages
@@ -1150,20 +1165,23 @@ export async function acceptTelegramInbound(
 
   // Handle unlinked Telegram users sending ordinary conversational messages
   if (!linkRow) {
-    const minId = `min_${crypto.randomUUID()}`;
-    await db
-      .prepare(
-        `INSERT INTO messages_in (id, workspace_id, user_id, channel, external_id, payload_fingerprint, raw_payload, status, acceptance_sequence, chat_id, error_message, created_at, updated_at)
-         VALUES (?, NULL, NULL, 'telegram', ?, ?, ?, 'unrouted', NULL, NULL, 'Unlinked Telegram account', ?, ?)`
-      )
-      .bind(minId, normalized.externalId, fingerprint, persistedPayload, now, now)
-      .run();
-
-    return {
-      status: 'unrouted',
+    return await replyTelegramAdmin(db, {
+      workspaceId: null,
+      userId: null,
+      chatId: null,
+      storeStatus: 'unrouted',
+      errorMessage: 'Unlinked Telegram account',
+      botInstallationId: normalized.botInstallationId,
+      telegramUserId: normalized.telegramUserId,
+      telegramChatId: normalized.telegramChatId,
+      externalId: normalized.externalId,
+      fingerprint,
+      persistedPayload,
+      now,
+      text: 'Your Telegram isn’t connected to Otis yet. Open Otis → Settings → Connect Telegram and tap the link to get started.',
+      resultStatus: 'unrouted',
       reason: 'Unlinked Telegram account',
-      message_in_id: minId,
-    };
+    }, options);
   }
 
   // Linked Telegram user
@@ -1203,7 +1221,7 @@ export async function acceptTelegramInbound(
         .bind(workspaceId, now, normalized.telegramUserId)
         .run();
     } else if (memberships.length > 1) {
-      // Ambiguous multiple memberships: do NOT guess, stay unrouted
+      // Ambiguous multiple memberships: do NOT guess, offer interactive picker buttons.
       await db
         .prepare(
           `UPDATE telegram_users SET selected_workspace_id = NULL, active_chat_id = NULL, updated_at = ? WHERE telegram_user_id = ?`
@@ -1211,21 +1229,42 @@ export async function acceptTelegramInbound(
         .bind(now, normalized.telegramUserId)
         .run();
 
-      const minId = `min_${crypto.randomUUID()}`;
-      await db
-        .prepare(
-          `INSERT INTO messages_in (id, workspace_id, user_id, channel, external_id, payload_fingerprint, raw_payload, status, acceptance_sequence, chat_id, error_message, created_at, updated_at)
-           VALUES (?, NULL, ?, 'telegram', ?, ?, ?, 'unrouted', NULL, NULL, 'Multiple workspaces available; please select a workspace first', ?, ?)`
-        )
-        .bind(minId, userId, normalized.externalId, fingerprint, persistedPayload, now, now)
-        .run();
+      const wsRows = (
+        await db
+          .prepare(
+            `SELECT w.id, w.name FROM workspaces w
+             JOIN workspace_users wu ON wu.workspace_id = w.id
+             WHERE wu.user_id = ? ORDER BY w.name ASC LIMIT 12`,
+          )
+          .bind(userId)
+          .all<{ id: string; name: string }>()
+      ).results ?? [];
+      const pickerMarkup: TelegramReplyMarkup | null = wsRows.length > 0
+        ? {
+            inline_keyboard: wsRows.map((ws) => [
+              { text: ws.name.slice(0, 32), callback_data: `cb:workspace:${ws.id}` },
+            ]),
+          }
+        : null;
 
-      return {
-        status: 'unrouted',
+      return await replyTelegramAdmin(db, {
+        workspaceId: null,
+        userId,
+        chatId: null,
+        storeStatus: 'unrouted',
+        errorMessage: 'Multiple workspaces available; please select a workspace first',
+        botInstallationId: normalized.botInstallationId,
+        telegramUserId: normalized.telegramUserId,
+        telegramChatId: normalized.telegramChatId,
+        externalId: normalized.externalId,
+        fingerprint,
+        persistedPayload,
+        now,
+        text: 'You belong to multiple workspaces. Tap one below (or send /workspace <name>):',
+        replyMarkup: pickerMarkup,
+        resultStatus: 'unrouted',
         reason: 'Multiple workspaces available; please select a workspace first',
-        message_in_id: minId,
-        user_id: userId,
-      };
+      }, options);
     } else {
       // 0 memberships
       await db
@@ -1569,33 +1608,157 @@ export async function acceptTelegramInbound(
     };
   }
 
-  if (normalized.kind === 'unsupported_media_only') {
-    const minId = `min_${crypto.randomUUID()}`;
-    await db
-      .prepare(
-        `INSERT INTO messages_in (id, workspace_id, user_id, channel, external_id, payload_fingerprint, raw_payload, status, acceptance_sequence, chat_id, error_message, created_at, updated_at)
-         VALUES (?, ?, ?, 'telegram', ?, ?, ?, 'unsupported', NULL, ?, 'Unsupported media only (metadata retained)', ?, ?)`
-      )
-      .bind(
-        minId,
-        workspaceId,
-        userId,
-        normalized.externalId,
-        fingerprint,
-        JSON.stringify({ unsupported_types: normalized.unsupportedMediaTypes }),
-        chatId,
-        now,
-        now,
-      )
-      .run();
+  if (normalized.kind === 'photo' && normalized.photo) {
+    if (options?.storage && options.botToken && options.fileTransport) {
+      try {
+        const accepted = await acceptTelegramPhotoMessage({
+          db,
+          storage: options.storage,
+          workspaceId,
+          userId,
+          chatId,
+          botToken: options.botToken,
+          externalId: normalized.externalId,
+          fingerprint,
+          persistedPayload,
+          photo: normalized.photo,
+          caption: normalized.text,
+          nowIso: now,
+          fetchFn: options.fileTransport,
+          platformKeys: options.platformKeys,
+        });
+        return {
+          status: 'accepted',
+          message_in_id: accepted.messageInId,
+          run_id: accepted.runId,
+          workspace_id: workspaceId,
+          user_id: userId,
+        };
+      } catch (err) {
+        const message = err instanceof TelegramMediaError ? err.message : 'Could not save that image.';
+        return await replyTelegramAdmin(db, {
+          workspaceId,
+          userId,
+          chatId,
+          storeStatus: 'processed',
+          errorMessage: `Photo rejected: ${message}`,
+          botInstallationId: normalized.botInstallationId,
+          telegramUserId: normalized.telegramUserId,
+          telegramChatId: normalized.telegramChatId,
+          externalId: normalized.externalId,
+          fingerprint,
+          persistedPayload,
+          now,
+          text: `I couldn’t process that image: ${message}`,
+          resultStatus: 'unsupported',
+          reason: message,
+        }, options);
+      }
+    }
+    return await replyTelegramAdmin(db, {
+      workspaceId,
+      userId,
+      chatId,
+      storeStatus: 'processed',
+      errorMessage: 'Image storage unavailable',
+      botInstallationId: normalized.botInstallationId,
+      telegramUserId: normalized.telegramUserId,
+      telegramChatId: normalized.telegramChatId,
+      externalId: normalized.externalId,
+      fingerprint,
+      persistedPayload,
+      now,
+      text: 'Image uploads aren’t available right now. Please send text instead.',
+      resultStatus: 'unsupported',
+      reason: 'Image storage unavailable',
+    }, options);
+  }
 
-    return {
-      status: 'unsupported',
+  if (normalized.kind === 'document' && normalized.document) {
+    if (options?.storage && options.botToken && options.fileTransport) {
+      try {
+        const accepted = await acceptTelegramDocumentMessage({
+          db,
+          storage: options.storage,
+          dispatchQueue: options.dispatchQueue,
+          workspaceId,
+          userId,
+          chatId,
+          botToken: options.botToken,
+          externalId: normalized.externalId,
+          fingerprint,
+          persistedPayload,
+          document: normalized.document,
+          caption: normalized.text,
+          nowIso: now,
+          fetchFn: options.fileTransport,
+        });
+        return {
+          status: 'accepted',
+          message_in_id: accepted.messageInId,
+          run_id: accepted.runId,
+          workspace_id: workspaceId,
+          user_id: userId,
+        };
+      } catch (err) {
+        const message = err instanceof TelegramMediaError ? err.message : 'Could not save that document.';
+        return await replyTelegramAdmin(db, {
+          workspaceId,
+          userId,
+          chatId,
+          storeStatus: 'processed',
+          errorMessage: `Document rejected: ${message}`,
+          botInstallationId: normalized.botInstallationId,
+          telegramUserId: normalized.telegramUserId,
+          telegramChatId: normalized.telegramChatId,
+          externalId: normalized.externalId,
+          fingerprint,
+          persistedPayload,
+          now,
+          text: `I couldn’t process that document: ${message}`,
+          resultStatus: 'unsupported',
+          reason: message,
+        }, options);
+      }
+    }
+    return await replyTelegramAdmin(db, {
+      workspaceId,
+      userId,
+      chatId,
+      storeStatus: 'processed',
+      errorMessage: 'Document storage unavailable',
+      botInstallationId: normalized.botInstallationId,
+      telegramUserId: normalized.telegramUserId,
+      telegramChatId: normalized.telegramChatId,
+      externalId: normalized.externalId,
+      fingerprint,
+      persistedPayload,
+      now,
+      text: 'Document uploads aren’t available right now. Please send text instead.',
+      resultStatus: 'unsupported',
+      reason: 'Document storage unavailable',
+    }, options);
+  }
+
+  if (normalized.kind === 'unsupported_media_only') {
+    const label = normalized.unsupportedMediaTypes.join(', ') || 'that file type';
+    return await replyTelegramAdmin(db, {
+      workspaceId,
+      userId,
+      chatId,
+      storeStatus: 'processed',
+      errorMessage: `Unsupported media only (${label})`,
+      botInstallationId: normalized.botInstallationId,
+      telegramUserId: normalized.telegramUserId,
+      telegramChatId: normalized.telegramChatId,
+      externalId: normalized.externalId,
+      fingerprint,
+      persistedPayload,
+      now,
+      text: `I can’t read ${label} yet. Supported: text, voice notes, photos (JPEG/PNG/WebP), PDF, TXT/MD/CSV/TSV/VCF, and locations.`,
+      resultStatus: 'unsupported',
       reason: 'Unsupported media only',
-      message_in_id: minId,
-      workspace_id: workspaceId,
-      user_id: userId,
-    };
+    }, options);
   }
 
   if (normalized.kind === 'unsupported_media_with_text') {
@@ -1603,6 +1766,7 @@ export async function acceptTelegramInbound(
     const minId = `min_${crypto.randomUUID()}`;
     const clarId = `clar_${crypto.randomUUID()}`;
     const runId = `run_${crypto.randomUUID()}`;
+    const promptText = `I can’t read the attached ${normalized.unsupportedMediaTypes.join(', ')} yet. Process just your text instead?`;
 
     // Get current business revision
     const wsRow = await db
@@ -1610,6 +1774,31 @@ export async function acceptTelegramInbound(
       .bind(workspaceId)
       .first<{ business_revision: number }>();
     const sourceRevision = wsRow ? wsRow.business_revision : 0;
+
+    const deliveryStmts = await buildTelegramDeliveryInserts(db, {
+      workspaceId,
+      userId,
+      chatId,
+      sourceMessageId: minId,
+      runId,
+      kind: 'question',
+      key: clarId,
+      text: promptText,
+      clarificationId: clarId,
+      replyMarkup: {
+        inline_keyboard: [
+          [
+            { text: 'Process text only', callback_data: `cb:textonly:${clarId}:yes` },
+            { text: 'Skip', callback_data: `cb:textonly:${clarId}:no` },
+          ],
+        ],
+      },
+      target: {
+        botInstallationId: normalized.botInstallationId,
+        telegramUserId: normalized.telegramUserId,
+        telegramChatId: normalized.telegramChatId,
+      },
+    });
 
     await db.batch([
       db
@@ -1648,12 +1837,13 @@ export async function acceptTelegramInbound(
           runId,
           minId,
           userId,
-          `Received media with text "${normalized.text}". Process text only?`,
+          promptText,
           JSON.stringify({ text: normalized.text, media_types: normalized.unsupportedMediaTypes }),
           sourceRevision,
           now,
           now,
         ),
+      ...deliveryStmts,
     ]);
 
     return {
@@ -1692,13 +1882,15 @@ export async function acceptTelegramInbound(
       now,
     });
     if (options?.botToken && normalized.telegramMessageId) {
-      sendTelegramReaction(
+      const reactionTask = sendTelegramReaction(
         options.botToken,
         normalized.telegramChatId,
         normalized.telegramMessageId,
         '✍️',
         options.adminTransport,
       ).catch(() => null);
+      if (options.waitUntil) options.waitUntil(reactionTask);
+      else void reactionTask;
     }
     return {
       status: 'accepted',

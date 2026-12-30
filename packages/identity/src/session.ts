@@ -3,7 +3,7 @@
  * Issues opaque random tokens, stores SHA-256 hashes in D1, handles cookies and CSRF.
  */
 
-import type { Session, User } from '@otis/contracts';
+import type { Session, User, WorkspaceMember } from '@otis/contracts';
 import { AUTH_BOUNDS } from '@otis/contracts';
 import { generateRandomToken, sha256 } from './crypto.js';
 
@@ -117,6 +117,94 @@ export async function verifySession(
   };
 
   return { session, user };
+}
+
+export interface VerifiedSessionMembershipResult extends VerifiedSessionResult {
+  membership: WorkspaceMember | null;
+}
+
+/**
+ * Verifies an opaque session token AND checks workspace membership in a single
+ * D1 query (one SHA-256 hash, one indexed roundtrip). Returns null when the
+ * session is missing, expired, or revoked; returns `membership: null` when the
+ * session is valid but the user is not an active member of `workspaceId`.
+ */
+export async function verifySessionAndMembership(
+  db: D1Database,
+  token: string,
+  workspaceId: string,
+): Promise<VerifiedSessionMembershipResult | null> {
+  if (!token || typeof token !== 'string') {
+    return null;
+  }
+
+  const tokenHash = await sha256(token);
+  const nowIso = new Date().toISOString();
+
+  const row = await db
+    .prepare(
+      `SELECT
+         s.id AS s_id,
+         s.token_hash AS s_token_hash,
+         s.user_id AS s_user_id,
+         s.created_at AS s_created_at,
+         s.expires_at AS s_expires_at,
+         s.last_seen_at AS s_last_seen_at,
+         u.id AS u_id,
+         u.firebase_uid AS u_firebase_uid,
+         u.email AS u_email,
+         u.display_name AS u_display_name,
+         u.created_at AS u_created_at,
+         u.updated_at AS u_updated_at,
+         wu.workspace_id AS m_workspace_id,
+         wu.user_id AS m_user_id,
+         wu.role AS m_role,
+         wu.joined_at AS m_joined_at,
+         wu.created_at AS m_created_at,
+         wu.updated_at AS m_updated_at
+       FROM sessions s
+       JOIN users u ON s.user_id = u.id
+       LEFT JOIN workspace_users wu ON wu.workspace_id = ? AND wu.user_id = u.id
+       WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?`,
+    )
+    .bind(workspaceId, tokenHash, nowIso)
+    .first<Record<string, unknown>>();
+
+  if (!row) {
+    return null;
+  }
+
+  const session: Session = {
+    id: String(row['s_id']),
+    token_hash: String(row['s_token_hash']),
+    user_id: String(row['s_user_id']),
+    created_at: String(row['s_created_at']),
+    expires_at: String(row['s_expires_at']),
+    revoked_at: null,
+    last_seen_at: row['s_last_seen_at'] ? String(row['s_last_seen_at']) : nowIso,
+  };
+
+  const user: User = {
+    id: String(row['u_id']),
+    firebase_uid: String(row['u_firebase_uid']),
+    email: row['u_email'] ? String(row['u_email']) : null,
+    display_name: row['u_display_name'] ? String(row['u_display_name']) : null,
+    created_at: String(row['u_created_at']),
+    updated_at: String(row['u_updated_at']),
+  };
+
+  const membership: WorkspaceMember | null = row['m_workspace_id']
+    ? {
+        workspace_id: String(row['m_workspace_id']),
+        user_id: String(row['m_user_id']),
+        role: row['m_role'] === 'owner' ? 'owner' : 'member',
+        joined_at: String(row['m_joined_at']),
+        created_at: String(row['m_created_at']),
+        updated_at: String(row['m_updated_at']),
+      }
+    : null;
+
+  return { session, user, membership };
 }
 
 /**

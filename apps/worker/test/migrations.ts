@@ -71,6 +71,8 @@ import sql33 from '../../../migrations/0034_erasure_attempt_keys.sql?raw';
 import sql34 from '../../../migrations/0035_retrieval.sql?raw';
 // @ts-expect-error Vite raw SQL import
 import sql35 from '../../../migrations/0036_default_muse_ember.sql?raw';
+// @ts-expect-error Vite raw SQL import
+import sql36 from '../../../migrations/0037_hot_path_indexes.sql?raw';
 export async function applyMigrationSql(db: D1Database, sql: string) {
   let statement = ''; let trigger = false;
   const run = async (stmt: string) => { await db.prepare(stmt).run(); };
@@ -82,7 +84,7 @@ export async function applyMigrationSql(db: D1Database, sql: string) {
   }
   if (statement.trim()) await run(statement);
 }
-export const ALL_MIGRATION_SQL = [sql0, sql1, sql2, sql3, sql4, sql5, sql6, sql7, sql8, sql9, sql10, sql11, sql12, sql13, sql14, sql15, sql16, sql17, sql18, sql19, sql20, sql21, sql22, sql23, sql24, sql25, sql26, sql27, sql28, sql29, sql30, sql31, sql32, sql33, sql34, sql35];
+export const ALL_MIGRATION_SQL = [sql0, sql1, sql2, sql3, sql4, sql5, sql6, sql7, sql8, sql9, sql10, sql11, sql12, sql13, sql14, sql15, sql16, sql17, sql18, sql19, sql20, sql21, sql22, sql23, sql24, sql25, sql26, sql27, sql28, sql29, sql30, sql31, sql32, sql33, sql34, sql35, sql36];
 export async function applyMigrations(db: D1Database) {
   for (const sql of ALL_MIGRATION_SQL) {
     await applyMigrationSql(db, sql);

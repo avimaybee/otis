@@ -101,6 +101,11 @@ export interface DurableAgentProgress {
     startedAtMs?: number;
     firstTextMs?: number;
     completedAtMs?: number;
+    contextMs?: number;
+    providerMs?: number;
+    toolsMs?: number;
+    toolCalls?: number;
+    duplicateReadsSkipped?: number;
   };
   pendingClarification?: {
     question: string;

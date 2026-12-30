@@ -35,6 +35,56 @@ export default defineConfig({
   build: {
     outDir: resolve(__dirname, 'apps/web/dist'),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/scheduler/') ||
+            id.includes('\\react\\') ||
+            id.includes('\\react-dom\\') ||
+            id.includes('\\scheduler\\')
+          ) {
+            return 'vendor-react';
+          }
+          if (
+            id.includes('@tanstack/react-query') ||
+            id.includes('@tanstack/query-core') ||
+            id.includes('@tanstack/react-router') ||
+            id.includes('@tanstack/router-core') ||
+            id.includes('@tanstack/history') ||
+            id.includes('@tanstack/store') ||
+            id.includes('@tanstack/react-store')
+          ) {
+            return 'vendor-tanstack';
+          }
+          if (
+            id.includes('react-markdown') ||
+            id.includes('remark-gfm') ||
+            id.includes('micromark') ||
+            id.includes('mdast-') ||
+            id.includes('hast-') ||
+            id.includes('unist-') ||
+            id.includes('vfile') ||
+            id.includes('property-information') ||
+            id.includes('character-entities') ||
+            id.includes('decode-named-character-reference')
+          ) {
+            return 'vendor-markdown';
+          }
+          if (
+            id.includes('radix-ui') ||
+            id.includes('@radix-ui/') ||
+            id.includes('@floating-ui/')
+          ) {
+            return 'vendor-react';
+          }
+          return undefined;
+        },
+      },
+    },
   },
   server: {
     port: 5173,

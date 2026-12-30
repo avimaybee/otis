@@ -153,7 +153,12 @@ function collectRunStepRefs(steps: RunStepSummary[]): {
     if (!res || typeof res !== 'object') continue;
     const data = (res['data'] && typeof res['data'] === 'object' ? res['data'] : res) as Record<string, unknown>;
 
-    if (step.tool_name === 'record_draft' || step.tool_name === 'mark_message_sent') {
+    if (
+      step.tool_name === 'record_draft' ||
+      step.tool_name === 'draft_message' ||
+      step.tool_name === 'update_draft' ||
+      step.tool_name === 'mark_message_sent'
+    ) {
       const draftId =
         typeof data['draft_id'] === 'string'
           ? data['draft_id']
@@ -170,6 +175,7 @@ function collectRunStepRefs(steps: RunStepSummary[]): {
 
     if (
       step.tool_name === 'create_entity' ||
+      step.tool_name === 'upsert_entity' ||
       step.tool_name === 'rename_entity' ||
       step.tool_name === 'set_field' ||
       step.tool_name === 'set_fields' ||
@@ -183,6 +189,16 @@ function collectRunStepRefs(steps: RunStepSummary[]): {
       if (Array.isArray(affected)) {
         for (const item of affected) {
           if (typeof item === 'string' && item.startsWith('ent_')) addEntity(item);
+        }
+      }
+      continue;
+    }
+
+    if (step.tool_name === 'find_entities') {
+      const candidates = Array.isArray(data['candidates']) ? data['candidates'] : [];
+      for (const cand of (candidates as Array<Record<string, unknown>>).slice(0, 6)) {
+        if (cand && typeof cand === 'object' && typeof cand['id'] === 'string') {
+          addEntity(cand['id']);
         }
       }
       continue;
@@ -347,50 +363,49 @@ export async function handleGetRun(
   }
   const run = parseRun(runRow);
 
-  const stepRows =
-    (
-      await env.DB
-        .prepare(
-          `SELECT step_index, tool_name, status, action_id, result_json, created_at, updated_at
-           FROM run_steps WHERE run_id = ? AND workspace_id = ?
-           ORDER BY step_index ASC`,
-        )
-        .bind(runId, workspaceId)
-        .all<Record<string, unknown>>()
-    ).results || [];
+  const detailBatch = await env.DB.batch([
+    env.DB
+      .prepare(
+        `SELECT step_index, tool_name, status, action_id, result_json, created_at, updated_at
+         FROM run_steps WHERE run_id = ? AND workspace_id = ?
+         ORDER BY step_index ASC`,
+      )
+      .bind(runId, workspaceId),
+    env.DB
+      .prepare(
+        `SELECT action_id, command_name, result_status, committed_revision, result_json, created_at
+         FROM action_receipts WHERE workspace_id = ? AND (run_id = ? OR source_message_id = ?)
+         ORDER BY created_at ASC, action_id ASC`,
+      )
+      .bind(workspaceId, runId, run.source_message_id),
+    env.DB
+      .prepare(
+        `SELECT id, workspace_id, chat_id, run_id, source_message_id, requester_user_id, question,
+                intended_operation, missing_fields, candidates_json, source_revision, status,
+                resolution_response, resolved_at, created_at, updated_at
+         FROM pending_clarifications WHERE run_id = ? AND workspace_id = ? AND status = 'pending'
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .bind(runId, workspaceId),
+    ...(run.chat_id
+      ? [
+          env.DB
+            .prepare(
+              `SELECT id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at
+               FROM run_activity WHERE workspace_id = ? AND chat_id = ? AND run_id = ?
+               ORDER BY cursor DESC LIMIT 200`,
+            )
+            .bind(workspaceId, run.chat_id, runId),
+        ]
+      : []),
+  ]);
 
-  const steps: RunStepSummary[] = stepRows.map((row) => mapStepRow(row));
-
-  const actionRows =
-    (
-      await env.DB
-        .prepare(
-          `SELECT action_id, command_name, result_status, committed_revision, result_json, created_at
-           FROM action_receipts WHERE workspace_id = ? AND (run_id = ? OR source_message_id = ?)
-           ORDER BY created_at ASC, action_id ASC`,
-        )
-        .bind(workspaceId, runId, run.source_message_id)
-        .all<Record<string, unknown>>()
-    ).results || [];
-
-  const actions: RunActionSummary[] = actionRows.map((row) => mapActionRow(row));
-
-  let activities: PublicActivity[] = [];
-  if (run.chat_id) {
-    const rows = await env.DB.prepare(`SELECT id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at FROM run_activity WHERE workspace_id = ? AND chat_id = ? AND run_id = ? ORDER BY cursor DESC LIMIT 200`).bind(workspaceId, run.chat_id, runId).all<Record<string, unknown>>();
-    activities = rows.results.reverse().map(publicActivityFromRow);
-  }
-
-  const clarification = await env.DB
-    .prepare(
-      `SELECT id, workspace_id, chat_id, run_id, source_message_id, requester_user_id, question,
-              intended_operation, missing_fields, candidates_json, source_revision, status,
-              resolution_response, resolved_at, created_at, updated_at
-       FROM pending_clarifications WHERE run_id = ? AND workspace_id = ? AND status = 'pending'
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .bind(runId, workspaceId)
-    .first<Record<string, unknown>>();
+  const steps: RunStepSummary[] = ((detailBatch[0]?.results ?? []) as Record<string, unknown>[]).map(mapStepRow);
+  const actions: RunActionSummary[] = ((detailBatch[1]?.results ?? []) as Record<string, unknown>[]).map(mapActionRow);
+  const clarification = ((detailBatch[2]?.results ?? [])[0] as Record<string, unknown> | undefined) ?? null;
+  const activities: PublicActivity[] = run.chat_id
+    ? (((detailBatch[3]?.results ?? []) as Record<string, unknown>[]).slice().reverse().map(publicActivityFromRow))
+    : [];
 
   const body: RunDetailResponse = {
     run,
@@ -402,28 +417,27 @@ export async function handleGetRun(
     usage: summarizeRunUsage(runRow['agent_progress_json']),
   };
   const memoryIds = collectMemoryIds(steps);
-  body.sources = [];
-  for (const id of memoryIds) {
-    const row = await env.DB.prepare(
-      `SELECT m.id, m.provenance, m.observed_at, u.display_name
-       FROM memory_entries m
-       LEFT JOIN users u ON u.id = m.author_user_id
-       WHERE m.workspace_id = ? AND m.id = ?`
-    ).bind(workspaceId, id).first<{ id: string; provenance: 'stated' | 'inferred'; observed_at: string; display_name: string | null }>();
-    if (row) {
-      body.sources.push({
-        memory_id: row.id,
-        provenance: row.provenance ?? 'stated',
-        label: `${row.display_name ?? 'Workspace'} · ${row.observed_at ? row.observed_at.slice(0, 10) : 'Note'}`,
-      });
-    }
-  }
-
   const stepRefs = collectRunStepRefs(steps);
-  const [draftMap, entityNames] = await Promise.all([
+  const [sourceRows, draftMap, entityNames] = await Promise.all([
+    memoryIds.length > 0
+      ? env.DB
+          .prepare(
+            `SELECT m.id, m.provenance, m.observed_at, u.display_name
+             FROM memory_entries m
+             LEFT JOIN users u ON u.id = m.author_user_id
+             WHERE m.workspace_id = ? AND m.id IN (${memoryIds.map(() => '?').join(',')})`,
+          )
+          .bind(workspaceId, ...memoryIds)
+          .all<{ id: string; provenance: 'stated' | 'inferred'; observed_at: string; display_name: string | null }>()
+          .then((res) => res.results ?? [])
+      : Promise.resolve([]),
     hydrateRunDrafts(env.DB, workspaceId, stepRefs.draftIds),
     hydrateEntityNames(env.DB, workspaceId, stepRefs.entityIds),
   ]);
+  const sourceById = new Map(sourceRows.map((row) => [row.id, mapSourceRow(row)]));
+  body.sources = memoryIds
+    .map((id) => sourceById.get(id))
+    .filter((s): s is MemorySourceReference => Boolean(s));
   const drafts = stepRefs.draftIds
     .map((p) => draftMap.get(p.draftId))
     .filter((d): d is RunDraftSummary => Boolean(d));
@@ -460,13 +474,34 @@ export async function handleListRuns(
     ids.push(id);
     if (ids.length >= DOMAIN_BOUNDS.MAX_TRANSCRIPT_PAGE) break;
   }
-  if (ids.length === 0) {
-    return jsonSuccess({ runs: [] } satisfies RunBatchResponse, 200, { 'x-request-id': requestId });
+  const runs = await loadRunDetailsBatch(env.DB, workspaceId, ids);
+  return jsonSuccess({ runs } satisfies RunBatchResponse, 200, { 'x-request-id': requestId });
+}
+
+/**
+ * Shared batched run hydration used by both GET /runs?ids=... and
+ * GET /chats/:chatId/snapshot. Batches steps, activities, and pending
+ * clarifications into one roundtrip instead of serial queries.
+ */
+export async function loadRunDetailsBatch(
+  db: D1Database,
+  workspaceId: string,
+  rawIds: string[],
+): Promise<RunDetailResponse[]> {
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const raw of rawIds) {
+    const id = raw.trim();
+    if (!id || id.length > 128 || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+    if (ids.length >= DOMAIN_BOUNDS.MAX_TRANSCRIPT_PAGE) break;
   }
+  if (ids.length === 0) return [];
   const placeholders = ids.map(() => '?').join(',');
 
   const runRows = (
-    await env.DB
+    await db
       .prepare(
         `SELECT id, workspace_id, chat_id, source_message_id, source_job_id, executor_kind, status,
                 model_key, attempt_id, lease_fence, error_code, error_message, agent_progress_json, created_at, updated_at
@@ -477,22 +512,58 @@ export async function handleListRuns(
   ).results || [];
   const runsById = new Map(runRows.map((row) => [String(row['id']), parseRun(row)]));
   const progressByRunId = new Map(runRows.map((row) => [String(row['id']), row['agent_progress_json']]));
-  if (runsById.size === 0) {
-    return jsonSuccess({ runs: [] } satisfies RunBatchResponse, 200, { 'x-request-id': requestId });
-  }
+  if (runsById.size === 0) return [];
   const found = ids.filter((id) => runsById.has(id));
   const foundPlaceholders = found.map(() => '?').join(',');
 
-  const stepRows = (
-    await env.DB
+  const sourceMessageIds = [...new Set(
+    [...runsById.values()].map((run) => run.source_message_id).filter((id): id is string => Boolean(id)),
+  )];
+  const actionSelect = `SELECT run_id, source_message_id, action_id, command_name, result_status, committed_revision, result_json, created_at
+           FROM action_receipts WHERE workspace_id = ? AND `;
+
+  const childStmts: D1PreparedStatement[] = [
+    db
       .prepare(
         `SELECT run_id, step_index, tool_name, status, action_id, result_json, created_at, updated_at
          FROM run_steps WHERE workspace_id = ? AND run_id IN (${foundPlaceholders})
          ORDER BY run_id ASC, step_index ASC`,
       )
-      .bind(workspaceId, ...found)
-      .all<Record<string, unknown>>()
-  ).results || [];
+      .bind(workspaceId, ...found),
+    db
+      .prepare(`${actionSelect}run_id IN (${foundPlaceholders})`)
+      .bind(workspaceId, ...found),
+    sourceMessageIds.length > 0
+      ? db
+          .prepare(`${actionSelect}source_message_id IN (${sourceMessageIds.map(() => '?').join(',')})`)
+          .bind(workspaceId, ...sourceMessageIds)
+      : db.prepare(`SELECT 1 WHERE 1 = 0`),
+    db
+      .prepare(
+        `SELECT id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at FROM (
+           SELECT id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at,
+                  ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY cursor DESC) AS rn
+           FROM run_activity WHERE workspace_id = ? AND run_id IN (${foundPlaceholders})
+         ) WHERE rn <= 200`,
+      )
+      .bind(workspaceId, ...found),
+    db
+      .prepare(
+        `SELECT id, workspace_id, chat_id, run_id, source_message_id, requester_user_id, question,
+                intended_operation, missing_fields, candidates_json, source_revision, status,
+                resolution_response, resolved_at, created_at, updated_at
+         FROM pending_clarifications WHERE workspace_id = ? AND run_id IN (${foundPlaceholders}) AND status = 'pending'
+         ORDER BY created_at DESC`,
+      )
+      .bind(workspaceId, ...found),
+  ];
+  const childBatch = await db.batch(childStmts);
+  const stepRows = (childBatch[0]?.results ?? []) as Record<string, unknown>[];
+  const directRows = (childBatch[1]?.results ?? []) as Record<string, unknown>[];
+  const viaSourceRows = sourceMessageIds.length > 0 ? ((childBatch[2]?.results ?? []) as Record<string, unknown>[]) : [];
+  const activityRows = (childBatch[3]?.results ?? []) as Record<string, unknown>[];
+  const clarificationRows = (childBatch[4]?.results ?? []) as Record<string, unknown>[];
+
   const stepsByRun = new Map<string, RunStepSummary[]>();
   for (const row of stepRows) {
     const runId = String(row['run_id']);
@@ -501,30 +572,6 @@ export async function handleListRuns(
     stepsByRun.set(runId, list);
   }
 
-  const sourceMessageIds = [...new Set(
-    [...runsById.values()].map((run) => run.source_message_id).filter((id): id is string => Boolean(id)),
-  )];
-  // Two single-predicate reads instead of one OR query: each binds at most
-  // one transcript page plus the workspace (well under D1's 100-parameter
-  // limit), and the merged rows sort exactly as the single-run query orders
-  // them. Receipts linked only by an unknown source message stay invisible,
-  // exactly as before.
-  const actionSelect = `SELECT run_id, source_message_id, action_id, command_name, result_status, committed_revision, result_json, created_at
-           FROM action_receipts WHERE workspace_id = ? AND `;
-  const directRows = (
-    await env.DB
-      .prepare(`${actionSelect}run_id IN (${foundPlaceholders})`)
-      .bind(workspaceId, ...found)
-      .all<Record<string, unknown>>()
-  ).results || [];
-  const viaSourceRows = sourceMessageIds.length > 0
-    ? (
-      await env.DB
-        .prepare(`${actionSelect}source_message_id IN (${sourceMessageIds.map(() => '?').join(',')})`)
-        .bind(workspaceId, ...sourceMessageIds)
-        .all<Record<string, unknown>>()
-    ).results || []
-    : [];
   const actionRows: Record<string, unknown>[] = [];
   const seenActions = new Set<string>();
   for (const row of [...directRows, ...viaSourceRows].sort((left, right) => {
@@ -535,24 +582,17 @@ export async function handleListRuns(
     const rightId = String(right['action_id']);
     return leftId === rightId ? 0 : leftId < rightId ? -1 : 1;
   })) {
-    // One query per linkage can return the same receipt twice; each run's
-    // detail independently includes it, exactly like the single-run query.
     const id = String(row['action_id']);
     if (seenActions.has(id)) continue;
     seenActions.add(id);
     actionRows.push(row);
   }
-  // Attribute each receipt to its run: direct run linkage first, falling back
-  // to the run that produced the same source message.
   const sourceToRun = new Map<string, string>();
   for (const run of runsById.values()) {
     if (run.source_message_id) sourceToRun.set(run.source_message_id, run.id);
   }
   const actionsByRun = new Map<string, RunActionSummary[]>();
   for (const row of actionRows) {
-    // A receipt belongs to every requested run it links: its own run first,
-    // plus the run that produced the same source message when different.
-    // Either linkage alone is enough; unknown linkages stay invisible.
     const targets = new Set<string>();
     const direct = row['run_id'] ? String(row['run_id']) : null;
     if (direct && runsById.has(direct)) targets.add(direct);
@@ -567,21 +607,6 @@ export async function handleListRuns(
     }
   }
 
-  // The most-recent-200 window per run is enforced in SQL: without it a
-  // full page of verbose runs would download unbounded history before the
-  // per-run slice below. D1's SQLite supports the window function.
-  const activityRows = (
-    await env.DB
-      .prepare(
-        `SELECT id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at FROM (
-           SELECT id, workspace_id, chat_id, run_id, cursor, type, payload_json, created_at,
-                  ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY cursor DESC) AS rn
-           FROM run_activity WHERE workspace_id = ? AND run_id IN (${foundPlaceholders})
-         ) WHERE rn <= 200`,
-      )
-      .bind(workspaceId, ...found)
-      .all<Record<string, unknown>>()
-  ).results || [];
   const activitiesByRun = new Map<string, PublicActivity[]>();
   for (const row of activityRows) {
     const runId = String(row['run_id']);
@@ -589,29 +614,11 @@ export async function handleListRuns(
     list.push(publicActivityFromRow(row));
     activitiesByRun.set(runId, list);
   }
-  // SQL returns the most-recent-200 window per run in arbitrary order;
-  // restore newest-first, re-enforce the window, then chronological output
-  // exactly like the single-run route.
   for (const [runId, list] of activitiesByRun) {
     list.sort((left, right) => right.cursor - left.cursor);
-    activitiesByRun.set(
-      runId,
-      list.slice(0, 200).reverse(),
-    );
+    activitiesByRun.set(runId, list.slice(0, 200).reverse());
   }
 
-  const clarificationRows = (
-    await env.DB
-      .prepare(
-        `SELECT id, workspace_id, chat_id, run_id, source_message_id, requester_user_id, question,
-                intended_operation, missing_fields, candidates_json, source_revision, status,
-                resolution_response, resolved_at, created_at, updated_at
-         FROM pending_clarifications WHERE workspace_id = ? AND run_id IN (${foundPlaceholders}) AND status = 'pending'
-         ORDER BY created_at DESC`,
-      )
-      .bind(workspaceId, ...found)
-      .all<Record<string, unknown>>()
-  ).results || [];
   const clarificationByRun = new Map<string, PendingClarification>();
   for (const row of clarificationRows) {
     const runId = String(row['run_id']);
@@ -626,25 +633,29 @@ export async function handleListRuns(
     for (const id of collected) memoryIds.add(id);
   }
   const sourceById = new Map<string, MemorySourceReference>();
-  // The cross-run id union can exceed D1's 100-parameter limit on a full
-  // page, so read it in bounded groups; per-run order comes from the
-  // collected id lists, never from row order.
   const memoryIdList = [...memoryIds];
-  for (let offset = 0; offset < memoryIdList.length; offset += 98) {
-    const group = memoryIdList.slice(offset, offset + 98);
-    const sourcePlaceholders = group.map(() => '?').join(',');
-    const sourceRows = (
-      await env.DB
-        .prepare(
-          `SELECT m.id, m.provenance, m.observed_at, u.display_name
-           FROM memory_entries m
-           LEFT JOIN users u ON u.id = m.author_user_id
-           WHERE m.workspace_id = ? AND m.id IN (${sourcePlaceholders})`,
-        )
-        .bind(workspaceId, ...group)
-        .all<{ id: string; provenance: 'stated' | 'inferred'; observed_at: string; display_name: string | null }>()
-    ).results || [];
-    for (const row of sourceRows) sourceById.set(row.id, mapSourceRow(row));
+  if (memoryIdList.length > 0) {
+    const memStmts: D1PreparedStatement[] = [];
+    for (let offset = 0; offset < memoryIdList.length; offset += 98) {
+      const group = memoryIdList.slice(offset, offset + 98);
+      const sourcePlaceholders = group.map(() => '?').join(',');
+      memStmts.push(
+        db
+          .prepare(
+            `SELECT m.id, m.provenance, m.observed_at, u.display_name
+             FROM memory_entries m
+             LEFT JOIN users u ON u.id = m.author_user_id
+             WHERE m.workspace_id = ? AND m.id IN (${sourcePlaceholders})`,
+          )
+          .bind(workspaceId, ...group),
+      );
+    }
+    const memBatch = await db.batch(memStmts);
+    for (const res of memBatch) {
+      for (const row of ((res.results ?? []) as Array<{ id: string; provenance: 'stated' | 'inferred'; observed_at: string; display_name: string | null }>)) {
+        sourceById.set(row.id, mapSourceRow(row));
+      }
+    }
   }
 
   const stepRefsByRun = new Map<string, ReturnType<typeof collectRunStepRefs>>();
@@ -657,8 +668,8 @@ export async function handleListRuns(
     allEntityIds.push(...collected.entityIds);
   }
   const [batchDraftMap, batchEntityNames] = await Promise.all([
-    hydrateRunDrafts(env.DB, workspaceId, allDraftPairs),
-    hydrateEntityNames(env.DB, workspaceId, allEntityIds),
+    hydrateRunDrafts(db, workspaceId, allDraftPairs),
+    hydrateEntityNames(db, workspaceId, allEntityIds),
   ]);
 
   const runs: RunDetailResponse[] = [];
@@ -685,7 +696,7 @@ export async function handleListRuns(
       usage: summarizeRunUsage(progressByRunId.get(id)),
     });
   }
-  return jsonSuccess({ runs } satisfies RunBatchResponse, 200, { 'x-request-id': requestId });
+  return runs;
 }
 
 function decodeToolResult(value: unknown): unknown {

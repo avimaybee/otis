@@ -2722,8 +2722,7 @@ export interface ProviderToolDeclaration {
 export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   {
     name: 'read_source',
-    description:
-      'Open an original workspace source by returned source/message ID, with author, time and surrounding conversation. Read this before treating a historical draft, suggestion or reply as a member promise.',
+    description: 'Read an original workspace message by ID with author, time, and surrounding context.',
     parameters: {
       type: 'object',
       properties: { source_id: { type: 'string' } },
@@ -2733,8 +2732,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'read_document',
-    description:
-      'Read bounded extracted sections from a private retained file (PDF, text, markdown) or a generated document revision. Discover media IDs in message document attachments, entity_file attachments, or query documents. Follow next_cursor for more; never claim unread sections or invented page numbers.',
+    description: 'Read extracted sections of a retained file or generated document revision. Page via next_cursor.',
     parameters: {
       type: 'object',
       properties: {
@@ -2748,8 +2746,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'link_attachment',
-    description:
-      'Keep a photo, PDF or original voice note with a client or a particular current entry. A link retains the original privately beyond chat retention. Use existing scoped media and client IDs.',
+    description: 'Link and retain a photo, PDF, or voice note on a client or interaction.',
     parameters: {
       type: 'object',
       properties: {
@@ -2764,8 +2761,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'unlink_attachment',
-    description:
-      'Remove a file from the current client view. Original bytes and history remain available for Undo. This does not erase the file.',
+    description: 'Unlink a file from a client view without deleting originals.',
     parameters: {
       type: 'object',
       properties: { link_id: { type: 'string' }, expected_revision: { type: 'integer' } },
@@ -2775,8 +2771,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'update_attachment',
-    description:
-      'Correct a saved voice transcript without changing original audio or original transcript. Use restore_original_transcript: true to restore the original instead of a correction. Explicitly release retention only after removing every active link; a 14-day grace starts and permits Undo. Query entity_file attachments for annotation_revision (0 initially).',
+    description: 'Overlay a corrected voice transcript (or restore original) or change retention after unlinking all links. Get annotation_revision from entity_file attachments.',
     parameters: {
       type: 'object',
       properties: {
@@ -2793,8 +2788,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'change_reminder_rule',
-    description:
-      'Create/edit/pause/cancel an explicitly requested recurring follow-up. Weekly uses selected weekdays (0 Sunday), HH:mm and IANA timezone. after_quote uses offered/expected, elapsed hours OR calendar days at a local time, and an explicit if_no_contact condition. Ask for missing timing/channel; never enable unsolicited follow-ups. Use entity_file reminders for IDs/revisions.',
+    description: 'Create/edit/pause/cancel a recurring follow-up (weekly or after_quote). Require explicit timing/tz/channel. Use entity_file reminders for IDs/revisions.',
     parameters: {
       type: 'object',
       properties: {
@@ -2833,8 +2827,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'search_workspace_history',
-    description:
-      'Find retained conversations across this workspace, including other chats. Member statements, Otis replies and system notices are distinguished; a draft or suggestion is not a promise. Read the original chat/source before a consequential write. Plain words only. Dates are inclusive zoned start/exclusive zoned end. Relevance is bounded; chronological pages support exhaustive matching coverage once backfill completes.',
+    description: 'Search past workspace chats. Plain words; zoned from/to dates; mode relevance|chronological. Verify promises with read_source.',
     parameters: {
       type: 'object',
       properties: {
@@ -2855,8 +2848,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'change_contact',
-    description:
-      'Add, edit, remove or choose a primary phone/email. Preserve original formatting and country-free local numbers. Use query entity_file contacts for current IDs/revisions; new contacts do not silently replace a primary.',
+    description: 'Save, remove, or set primary phone/email preserving formatting. Read entity_file contacts for IDs/revisions.',
     parameters: {
       type: 'object',
       properties: {
@@ -2875,8 +2867,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'merge_entities',
-    description:
-      'Combine two explicitly identified duplicate clients while preserving both original files and sources. First query merge_preview with entity_id and target_entity_id. Use the returned workspace revision. Unchosen conflicting facts remain disputed; decisions map field names to the chosen original client ID. Never infer same-person identity from similar names.',
+    description: 'Merge two explicitly confirmed duplicate clients. Call query merge_preview first for expected_revision; decisions map conflicting field names to chosen entity ID.',
     parameters: {
       type: 'object',
       properties: {
@@ -2891,14 +2882,13 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'find_entities',
-    description:
-      'Find entities matching a query by exact name, alias, or fuzzy similarity. Returns candidate matches with confidence scores.',
+    description: 'Find clients/entities by name, alias, or fuzzy match.',
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'The entity search query string.' },
-        kind: { type: 'string', description: 'Optional entity kind filter.' },
-        limit: { type: 'integer', description: 'Maximum number of candidates to return (1-50).' },
+        query: { type: 'string' },
+        kind: { type: 'string' },
+        limit: { type: 'integer' },
       },
       required: ['query'],
       additionalProperties: false,
@@ -2906,13 +2896,12 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'upsert_entity',
-    description:
-      'Find an unambiguous existing entity or create a new one. Never creates near-duplicates automatically.',
+    description: 'Find an unambiguous entity or create a new one.',
     parameters: {
       type: 'object',
       properties: {
-        name: { type: 'string', description: 'Canonical entity name.' },
-        kind: { type: 'string', description: 'Entity kind (e.g. business, person, lead).' },
+        name: { type: 'string' },
+        kind: { type: 'string' },
       },
       required: ['name'],
       additionalProperties: false,
@@ -2920,12 +2909,12 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'rename_entity',
-    description: 'Explicitly rename an existing entity.',
+    description: 'Rename an existing entity.',
     parameters: {
       type: 'object',
       properties: {
-        entity_id: { type: 'string', description: 'ID of the existing entity to rename.' },
-        new_name: { type: 'string', description: 'Explicit new canonical name.' },
+        entity_id: { type: 'string' },
+        new_name: { type: 'string' },
       },
       required: ['entity_id', 'new_name'],
       additionalProperties: false,
@@ -2933,16 +2922,12 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'delete_entity',
-    description:
-      'Delete an entity and all of its details (fields, aliases, tasks, drafts, entity notes) after the member confirms. Find the entity first with find_entities; the member is asked to confirm before anything is removed, and the confirmed answer resumes the deletion automatically.',
+    description: 'Delete an entity and its records after member confirmation. Find the entity first.',
     parameters: {
       type: 'object',
       properties: {
-        entity_id: { type: 'string', description: 'ID of the existing entity to delete.' },
-        reason: {
-          type: 'string',
-          description: 'Optional short reason recorded with the deletion (e.g. fake test data).',
-        },
+        entity_id: { type: 'string' },
+        reason: { type: 'string' },
       },
       required: ['entity_id'],
       additionalProperties: false,
@@ -2950,18 +2935,17 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'log_event',
-    description: 'Record an interaction note, visit, contact, or quote for an entity.',
+    description: 'Log an interaction (note/visit/contact/quote). Amounts are integer minor units.',
     parameters: {
       type: 'object',
       properties: {
-        entity_id: { type: 'string', description: 'Optional target entity ID.' },
+        entity_id: { type: 'string' },
         kind: { type: 'string', enum: ['note', 'visit', 'contact', 'quote'] },
         payload: {
           type: 'object',
-          description:
-            'Typed payload matching kind. Note: { text }. Visit: { summary, contact_made, location? }. Contact: { summary, channel: phone|email|in_person|telegram|whatsapp|other }. Quote: { amount (integer minor units >= 0), currency (3-letter ISO), role: offered|expected, description? }.',
+          description: 'note:{text} | visit:{summary,contact_made,location?} | contact:{summary,channel} | quote:{amount,currency,role:offered|expected,description?}',
         },
-        occurred_at: { type: 'string', description: 'ISO timestamp of occurrence.' },
+        occurred_at: { type: 'string' },
         provenance: { type: 'string', enum: ['stated', 'inferred'] },
       },
       required: ['kind', 'payload'],
@@ -2970,29 +2954,18 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'revise_interaction',
-    description:
-      'Correct one logged note, visit, contact, or quote identified by its interaction event ID. Applies only when the entry is still current: expected_head_event_id must be the exact current head, otherwise the call conflicts instead of overwriting a teammate edit. The kind never changes and a revision keeps the same entity; omit occurred_at to keep the original date.',
+    description: 'Revise one current interaction by root ID + expected_head_event_id. Omit occurred_at to keep date.',
     parameters: {
       type: 'object',
       properties: {
-        interaction_id: {
-          type: 'string',
-          description: 'Original interaction event ID (the stable root).',
-        },
-        expected_head_event_id: {
-          type: 'string',
-          description: 'Exact current head event ID; stale values conflict.',
-        },
+        interaction_id: { type: 'string' },
+        expected_head_event_id: { type: 'string' },
         kind: { type: 'string', enum: ['note', 'visit', 'contact', 'quote'] },
         payload: {
           type: 'object',
-          description:
-            'Replacement payload matching kind, validated exactly like new logging. Note: { text }. Visit: { summary, contact_made, location? }. Contact: { summary, channel }. Quote: { amount (integer minor units >= 0), currency (3-letter ISO), role: offered|expected }.',
+          description: 'Same shape as log_event payload.',
         },
-        occurred_at: {
-          type: 'string',
-          description: 'New ISO occurrence timestamp. Omit to keep the original date.',
-        },
+        occurred_at: { type: 'string' },
       },
       required: ['interaction_id', 'expected_head_event_id', 'kind', 'payload'],
       additionalProperties: false,
@@ -3000,23 +2973,13 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'remove_interaction',
-    description:
-      'Remove one logged note, visit, contact, or quote from current use. The original report and history are retained and Undo restores the entry. Applies only when the entry is still current: expected_head_event_id must be the exact current head.',
+    description: 'Remove one current interaction by root ID + expected_head_event_id (Undo restores it).',
     parameters: {
       type: 'object',
       properties: {
-        interaction_id: {
-          type: 'string',
-          description: 'Original interaction event ID (the stable root).',
-        },
-        expected_head_event_id: {
-          type: 'string',
-          description: 'Exact current head event ID; stale values conflict.',
-        },
-        reason: {
-          type: 'string',
-          description: 'Optional short reason recorded with the removal (e.g. duplicate entry).',
-        },
+        interaction_id: { type: 'string' },
+        expected_head_event_id: { type: 'string' },
+        reason: { type: 'string' },
       },
       required: ['interaction_id', 'expected_head_event_id'],
       additionalProperties: false,
@@ -3024,12 +2987,11 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'set_fields',
-    description:
-      'Update core entity fields (status, phone, preferred_language, assigned_user_id, quote, company, address). Quote amounts must be integer minor units. Use change_contact for additional phones/emails.',
+    description: 'Set core entity fields atomically. Quotes use integer minor units; extra phones/emails use change_contact.',
     parameters: {
       type: 'object',
       properties: {
-        entity_id: { type: 'string', description: 'Target entity ID.' },
+        entity_id: { type: 'string' },
         fields: {
           type: 'array',
           items: {
@@ -3054,8 +3016,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'resolve_conflict',
-    description:
-      'Resolve a disputed field by choosing a verified value from competing candidate events.',
+    description: 'Resolve a disputed field from candidate_event_ids.',
     parameters: {
       type: 'object',
       properties: {
@@ -3071,8 +3032,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'create_task',
-    description:
-      'Create an actionable task. Requires either a validated due date/instant or explicit_no_deadline=true.',
+    description: 'Create a task with explicit due date/instant or explicit_no_deadline=true.',
     parameters: {
       type: 'object',
       properties: {
@@ -3098,8 +3058,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'update_task',
-    description:
-      'Update task title, status (open/done/cancelled), due date, or snooze (null clears the snooze).',
+    description: 'Update task title, status, due date, or snooze_until (null clears).',
     parameters: {
       type: 'object',
       properties: {
@@ -3118,10 +3077,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
           required: ['kind', 'timezone'],
           additionalProperties: false,
         },
-        snooze_until: {
-          type: 'string',
-          description: 'Offset-bearing ISO instant to snooze until, or null to clear the snooze.',
-        },
+        snooze_until: { type: 'string' },
       },
       required: ['task_id'],
       additionalProperties: false,
@@ -3129,8 +3085,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'draft_message',
-    description:
-      'Record an outward draft message (whatsapp, email, sms, other) upon explicit request.',
+    description: 'Create an outward message draft (never sends externally).',
     parameters: {
       type: 'object',
       properties: {
@@ -3145,7 +3100,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'update_draft',
-    description: 'Update content or recipient of an existing draft.',
+    description: 'Update draft content or recipient.',
     parameters: {
       type: 'object',
       properties: {
@@ -3160,7 +3115,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'mark_message_sent',
-    description: 'Mark a draft message as sent based on explicit member confirmation.',
+    description: 'Mark a draft sent after explicit member confirmation.',
     parameters: {
       type: 'object',
       properties: {
@@ -3172,16 +3127,14 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'edit_records',
-    description:
-      'Edit Your information table cells, rows, columns, and lists through the shared record operations: cell.set, cell.clear, item.edit, item.remove, row.create, row.remove, row.restore, field.create, field.update, field.archive, field.restore, list.create, list.update, list.archive, list.restore, calculation.define. Every op needs a unique op_id; edits carry the base_token shown with the value. On a saved target the batch commits atomically; on a draft target it stages a patch the member still saves. Discover lists, columns, and bindings with query records first.',
+    description: 'Edit Information lists/columns/rows/cells (cell.set/clear, item.edit/remove, row/field/list ops, calculation.define) with unique op_id + base_token. Query records first.',
     parameters: {
       type: 'object',
       properties: {
-        list_id: { type: 'string', description: 'Records list carrying the edits.' },
+        list_id: { type: 'string' },
         operations: {
           type: 'array',
           items: { type: 'object' },
-          description: 'Record edits with unique op_ids and base preconditions.',
         },
       },
       required: ['list_id', 'operations'],
@@ -3190,8 +3143,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'query',
-    description:
-      'Query scoped business records. entity_file returns the complete client-file overview with facts, contacts, work, quotes, notes, files, attribution and honest section coverage. members returns the workspace team roster, their names, emails, roles, and user IDs. duplicates scans for similar entity pairs to compare or merge. search performs a unified search across clients, notes, quotes, tasks, files, and conversation history. merge_preview compares entity_id and target_entity_id before an explicitly requested combination. interactions is current editable entries with root/head IDs; events is immutable history. lead_overview gives full filtered counts and paged next steps. records reads an information list page with columns, stable row refs, typed values, versions, and bindings: discover lists and columns there before edit_records. documents lists generated documents in the chat or workspace with their revision state, title, and PDF render status.',
+    description: 'Read workspace resources: entities, tasks (order:overdue_first), events, interactions, drafts, attachments, lead_overview, entity_file (full client file; page via section/cursor), merge_preview, followups, members, duplicates, search (filters.text), records (filters.list_id), documents.',
     parameters: {
       type: 'object',
       properties: {
@@ -3218,28 +3170,21 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
         section: {
           type: 'string',
           enum: [...ENTITY_FILE_SECTIONS],
-          description: 'entity_file only: load another page of just this section.',
         },
         order: { type: 'string', enum: ['occurred', 'recorded', 'overdue_first'] },
         filters: {
           type: 'object',
           properties: {
-            interaction_id: {
-              type: 'string',
-              description: 'Stable original entry ID (interactions only).',
-            },
+            interaction_id: { type: 'string' },
             entity_id: { type: 'string' },
             target_entity_id: { type: 'string' },
+            list_id: { type: 'string' },
             author_user_id: { type: 'string' },
-            include_removed: {
-              type: 'boolean',
-              description:
-                'Include removed file links in entity_file attachments, for retention release or history.',
-            },
-            from: { type: 'string', description: 'Inclusive zoned occurrence timestamp.' },
-            to: { type: 'string', description: 'Exclusive zoned occurrence timestamp.' },
-            recorded_from: { type: 'string', description: 'Inclusive zoned recorded timestamp (events only, e.g. what changed since yesterday).' },
-            recorded_to: { type: 'string', description: 'Exclusive zoned recorded timestamp (events only).' },
+            include_removed: { type: 'boolean' },
+            from: { type: 'string' },
+            to: { type: 'string' },
+            recorded_from: { type: 'string' },
+            recorded_to: { type: 'string' },
             entity_status: { type: 'string' },
             task_status: { type: 'string' },
             event_kind: { type: 'string' },
@@ -3258,25 +3203,14 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
                 enum: ['status', 'next_step', 'due', 'owner', 'last_contact'],
               },
             },
-            chat_id: { type: 'string', description: 'Chat ID filter (documents resource only).' },
-            document_id: { type: 'string', description: 'Document ID filter (documents resource only).' },
+            chat_id: { type: 'string' },
+            document_id: { type: 'string' },
           },
           additionalProperties: false,
         },
-        entity_id: {
-          type: 'string',
-          description:
-            'Entity ID (for entity_file, merge_preview, or interactions). Can also be supplied inside filters.',
-        },
-        target_entity_id: {
-          type: 'string',
-          description:
-            'Target entity ID for merge_preview. Can also be supplied inside filters.',
-        },
-        text: {
-          type: 'string',
-          description: 'Search query text (search resource only). Can also be supplied inside filters.',
-        },
+        entity_id: { type: 'string' },
+        target_entity_id: { type: 'string' },
+        text: { type: 'string' },
         limit: { type: 'integer' },
         cursor: { type: 'string' },
       },
@@ -3286,8 +3220,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'view_image',
-    description:
-      'Load a retained conversation image into this turn’s visual context by media ID (from query attachments). The image appears alongside the result; never ask the user for internal IDs.',
+    description: 'Load a retained image into visual context by media_id.',
     parameters: {
       type: 'object',
       properties: {
@@ -3300,7 +3233,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'search_memory',
-    description: 'Search active curated memory notes across the workspace.',
+    description: 'Search active memory notes.',
     parameters: {
       type: 'object',
       properties: {
@@ -3315,7 +3248,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'get_memory',
-    description: 'Get details of a single memory note by ID.',
+    description: 'Get one memory note by ID.',
     parameters: {
       type: 'object',
       properties: {
@@ -3327,20 +3260,13 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'read_chat_history',
-    description:
-      'Read older chat messages beyond the current turn window. Defaults to the current chat; page backwards with before_sequence.',
+    description: 'Read older chat messages before before_sequence (limit 1-50).',
     parameters: {
       type: 'object',
       properties: {
-        chat_id: {
-          type: 'string',
-          description: 'Chat to read; defaults to the current chat. Must belong to the workspace.',
-        },
-        before_sequence: {
-          type: 'integer',
-          description: 'Return messages below this sequence number.',
-        },
-        limit: { type: 'integer', description: 'Rows per page, 1-50. Defaults to 20.' },
+        chat_id: { type: 'string' },
+        before_sequence: { type: 'integer' },
+        limit: { type: 'integer' },
       },
       required: [],
       additionalProperties: false,
@@ -3348,22 +3274,14 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'create_reminder',
-    description:
-      'Set a one-off reminder delivered once at the given instant over the chosen channel.',
+    description: 'Create a one-off reminder at a future offset-bearing ISO instant.',
     parameters: {
       type: 'object',
       properties: {
-        text: { type: 'string', description: 'Reminder text, up to 500 characters.' },
-        at: {
-          type: 'string',
-          description: 'Offset-bearing ISO instant to fire at. Must lie in the future.',
-        },
-        timezone: { type: 'string', description: 'IANA display zone for the confirmation copy.' },
-        channel: {
-          type: 'string',
-          enum: ['web', 'telegram'],
-          description: 'Delivery channel. Defaults to web.',
-        },
+        text: { type: 'string' },
+        at: { type: 'string' },
+        timezone: { type: 'string' },
+        channel: { type: 'string', enum: ['web', 'telegram'] },
       },
       required: ['text', 'at'],
       additionalProperties: false,
@@ -3371,17 +3289,14 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'update_reminder',
-    description: 'Change a pending reminder before it fires.',
+    description: 'Update a pending reminder before it fires.',
     parameters: {
       type: 'object',
       properties: {
         reminder_id: { type: 'string' },
         text: { type: 'string' },
-        at: {
-          type: 'string',
-          description: 'Offset-bearing ISO instant to fire at. Must lie in the future.',
-        },
-        timezone: { type: 'string', description: 'IANA display zone for the confirmation copy.' },
+        at: { type: 'string' },
+        timezone: { type: 'string' },
         channel: { type: 'string', enum: ['web', 'telegram'] },
       },
       required: ['reminder_id'],
@@ -3390,7 +3305,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'cancel_reminder',
-    description: 'Cancel a pending reminder so it never fires.',
+    description: 'Cancel a pending reminder.',
     parameters: {
       type: 'object',
       properties: {
@@ -3402,7 +3317,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'remember_context',
-    description: 'Curate a durable memory note for the workspace, an entity, or a member.',
+    description: 'Save a durable memory note (workspace, entity, or member_in_workspace).',
     parameters: {
       type: 'object',
       properties: {
@@ -3427,7 +3342,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'forget_memory',
-    description: 'Explicitly forget a durable memory note and suppress it from future retrieval.',
+    description: 'Suppress a durable memory note from retrieval.',
     parameters: {
       type: 'object',
       properties: {
@@ -3440,7 +3355,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'update_preference',
-    description: 'Update authenticated member preferences (language, brief schedule/delivery).',
+    description: 'Update member preferences (language, brief schedule/channel).',
     parameters: {
       type: 'object',
       properties: {
@@ -3457,15 +3372,11 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'set_chat_thinking',
-    description: 'Set the model thinking effort for future messages in this chat.',
+    description: 'Set thinking effort for this chat (supported levels depend on active model; or default).',
     parameters: {
       type: 'object',
       properties: {
-        level: {
-          type: 'string',
-          description:
-            "Thinking effort level ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', or 'default'; 'max' only applies to DeepSeek, 'minimal' only to Muse Spark)",
-        },
+        level: { type: 'string' },
       },
       required: ['level'],
       additionalProperties: false,
@@ -3473,16 +3384,11 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'set_chat_model',
-    description:
-      'Switch the active conversation model for this chat (e.g. "gemini-3.5-flash-lite", "deepseek-v4.1-flash", "mimo-v2.5", "default"). Use when the user asks to switch or change the model.',
+    description: 'Switch the chat model by key, name, alias, or default.',
     parameters: {
       type: 'object',
       properties: {
-        model: {
-          type: 'string',
-          description:
-            'The model key, name, or alias to switch to (e.g. "gemini 3.5", "deepseek", "mimo 2.5", "default").',
-        },
+        model: { type: 'string' },
       },
       required: ['model'],
       additionalProperties: false,
@@ -3490,15 +3396,11 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'execute_command',
-    description:
-      'Execute a slash command on behalf of the user (e.g. "/model gemini 3.5", "/thinking minimal", "/undo", "/today").',
+    description: 'Execute a slash command (e.g. /model, /thinking, /undo, /today, /status).',
     parameters: {
       type: 'object',
       properties: {
-        command_text: {
-          type: 'string',
-          description: 'The full slash command text including slash and arguments.',
-        },
+        command_text: { type: 'string' },
       },
       required: ['command_text'],
       additionalProperties: false,
@@ -3506,8 +3408,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'undo',
-    description:
-      'Revert recent actions in the current chat. from_here is the default grouped mode.',
+    description: 'Revert recent actions (default mode: from_here).',
     parameters: {
       type: 'object',
       properties: {
@@ -3520,8 +3421,7 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'request_clarification',
-    description:
-      'Ask the user a concise question before executing an action when required details are ambiguous or missing.',
+    description: 'Ask one focused question when required details are missing or ambiguous.',
     parameters: {
       type: 'object',
       properties: {
@@ -3537,25 +3437,14 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'document_start',
-    description:
-      'Start a new generated document draft or a new revision of an existing document. Specify the title and intended sections. For a revision, pass document_id and optionally base_revision_id.',
+    description: 'Start a generated document draft or revision (pass document_id for revisions).',
     parameters: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: 'The title of the document.' },
-        intended_sections: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of planned section titles or topics.',
-        },
-        document_id: {
-          type: 'string',
-          description: 'Optional ID of an existing document to create a new revision for.',
-        },
-        base_revision_id: {
-          type: 'string',
-          description: 'Optional base revision ID to branch from.',
-        },
+        title: { type: 'string' },
+        intended_sections: { type: 'array', items: { type: 'string' } },
+        document_id: { type: 'string' },
+        base_revision_id: { type: 'string' },
       },
       required: ['title', 'intended_sections'],
       additionalProperties: false,
@@ -3563,26 +3452,24 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'document_write_section',
-    description:
-      'Write or update a few sections of a document draft (at most 2-3 sections per call for long documents so each response fits the output budget). Each section has an id, title, and rich markdown content. Spread extensive documents across multiple calls, keeping saved section IDs unchanged.',
+    description: 'Write 2-3 markdown sections per call into a draft revision; keep section IDs stable.',
     parameters: {
       type: 'object',
       properties: {
-        document_id: { type: 'string', description: 'The ID of the document being drafted.' },
-        revision_id: { type: 'string', description: 'The ID of the draft revision.' },
+        document_id: { type: 'string' },
+        revision_id: { type: 'string' },
         sections: {
           type: 'array',
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string', description: "Section slug or identifier, e.g. 'sec-intro'." },
-              title: { type: 'string', description: 'Section heading title.' },
-              content_markdown: { type: 'string', description: 'Markdown content for this section.' },
+              id: { type: 'string' },
+              title: { type: 'string' },
+              content_markdown: { type: 'string' },
             },
             required: ['id', 'title', 'content_markdown'],
             additionalProperties: false,
           },
-          description: 'Sections to save in this round (up to 16; use at most 2-3 for long documents).',
         },
       },
       required: ['document_id', 'revision_id', 'sections'],
@@ -3591,17 +3478,13 @@ export const ALL_AGENT_TOOLS: ProviderToolDeclaration[] = [
   },
   {
     name: 'document_publish',
-    description:
-      'Finalize and publish a document draft revision, assembling sections into a complete markdown document and queuing background PDF rendering.',
+    description: 'Publish a draft revision and queue PDF rendering (render_pdf defaults true).',
     parameters: {
       type: 'object',
       properties: {
-        document_id: { type: 'string', description: 'The ID of the document to publish.' },
-        revision_id: { type: 'string', description: 'The draft revision ID to publish.' },
-        render_pdf: {
-          type: 'boolean',
-          description: 'Whether to generate a printable PDF artifact (defaults to true).',
-        },
+        document_id: { type: 'string' },
+        revision_id: { type: 'string' },
+        render_pdf: { type: 'boolean' },
       },
       required: ['document_id', 'revision_id'],
       additionalProperties: false,

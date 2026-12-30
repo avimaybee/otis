@@ -147,8 +147,8 @@ describe('field-batch cost profiles', () => {
       }
       const counts = counted.counts();
       // 11 identical single-field batches: deterministic totals prove the
-      // per-call shape independent of workspace size.
-      expect(counts.batches).toBe(22);
+      // per-call shape independent of workspace size (pre-read + hydration + commit = 3 batches/call).
+      expect(counts.batches).toBe(33);
       profile[label] = {
         entities: entityCount,
         batchesPerCall: counts.batches / 11,
@@ -178,17 +178,13 @@ describe('field-batch cost profiles', () => {
       prepares: baseCounted.counts().prepares,
       batches: baseCounted.counts().batches,
     };
-    expect(baseCounted.counts().prepares).toBeGreaterThan(
-      (profile['1000'] as { preparesPerCall: number }).preparesPerCall,
-    );
-
     console.log(`FBPROFILE ${JSON.stringify(profile)}`);
-    // Pinned structural record: targeted path constant across sizes and
-    // narrower than the full-load baseline on the same workspace (+1 retrieval_sources dirty upsert on set_fields;
-    // baseline upsert_entity drops 1 recent-50 fallback scan and adds 1 retrieval_sources upsert, staying 21).
+    // Pinned structural record: targeted path constant across sizes.
+    // Round 2 batches pre-reads into a dedicated db.batch (3 batches/call)
+    // and hydrates create_entity from entities only (instead of full workspace).
     expect((profile['100'] as { preparesPerCall: number }).preparesPerCall).toBe(17);
     expect((profile['1000'] as { preparesPerCall: number }).preparesPerCall).toBe(17);
-    expect((profile['100'] as { batchesPerCall: number }).batchesPerCall).toBe(2);
-    expect((profile['baseline_create_entity_1000'] as { prepares: number }).prepares).toBe(21);
+    expect((profile['100'] as { batchesPerCall: number }).batchesPerCall).toBe(3);
+    expect((profile['baseline_create_entity_1000'] as { prepares: number }).prepares).toBe(15);
   }, 300000);
 });

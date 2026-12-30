@@ -8,10 +8,13 @@
  * with the URL, and no manual pushState/popstate navigation ownership remains.
  */
 
-import { createContext, useContext } from 'react';
+import { createContext, lazy, Suspense, useContext } from 'react';
 import { createMemoryHistory, createRootRoute, createRoute, createRouter } from '@tanstack/react-router';
 import { ConversationScreen } from './ConversationScreen.js';
-import { RecordsScreen } from './components/records/RecordsScreen.js';
+
+const RecordsScreen = lazy(() =>
+  import('./components/records/RecordsScreen.js').then((m) => ({ default: m.RecordsScreen })),
+);
 
 export interface SessionContextValue {
   userId: string;
@@ -110,26 +113,28 @@ function RecordsRouteView() {
   const fallbackWorkspace = session.workspaces[0]?.id ?? '';
   const workspaceId = session.workspaces.some(item => item.id === search.workspace) ? search.workspace! : fallbackWorkspace;
   return (
-    <RecordsScreen
-      workspaceId={workspaceId}
-      listId={search.list ?? null}
-      viewId={search.view ?? null}
-      workspaces={session.workspaces}
-      userId={session.userId}
-      members={session.members}
-      onSignOut={session.onSignOut}
-      onRefreshSession={session.onRefreshSession}
-      onNavigate={(workspace, nextChat, replace) =>
-        navigate({ to: '/', search: { workspace, chat: nextChat ?? 'new' }, replace: replace ?? false })
-      }
-      onNavigateToList={(workspace, listId, replace, viewId) =>
-        navigate({
-          to: '/records',
-          search: { workspace, list: listId, ...(viewId ? { view: viewId } : {}) },
-          replace: replace ?? false,
-        })
-      }
-    />
+    <Suspense fallback={null}>
+      <RecordsScreen
+        workspaceId={workspaceId}
+        listId={search.list ?? null}
+        viewId={search.view ?? null}
+        workspaces={session.workspaces}
+        userId={session.userId}
+        members={session.members}
+        onSignOut={session.onSignOut}
+        onRefreshSession={session.onRefreshSession}
+        onNavigate={(workspace, nextChat, replace) =>
+          navigate({ to: '/', search: { workspace, chat: nextChat ?? 'new' }, replace: replace ?? false })
+        }
+        onNavigateToList={(workspace, listId, replace, viewId) =>
+          navigate({
+            to: '/records',
+            search: { workspace, list: listId, ...(viewId ? { view: viewId } : {}) },
+            replace: replace ?? false,
+          })
+        }
+      />
+    </Suspense>
   );
 }
 

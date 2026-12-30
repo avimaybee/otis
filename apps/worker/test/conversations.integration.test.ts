@@ -641,7 +641,7 @@ describe('Worker Conversations & Inbound Integration (workerd runtime)', () => {
       expect(run!['workspace_id']).toBe(workspaceId);
     });
 
-    it('handles unsupported photo with text by asking confirmation, without partial silent processing', async () => {
+    it('handles unsupported video with text by asking confirmation, without partial silent processing', async () => {
       const res = await SELF.fetch('http://localhost/api/inbound/telegram', {
         method: 'POST',
         headers: {
@@ -655,7 +655,7 @@ describe('Worker Conversations & Inbound Integration (workerd runtime)', () => {
             from: { id: 888002 },
             chat: { id: 888002, type: 'private' },
             date: 1700000000,
-            photo: [{ file_id: 'ph_999' }],
+            video: { file_id: 'vid_999' },
             caption: 'Here is the receipt for 500 euros',
           },
         }),
@@ -665,10 +665,10 @@ describe('Worker Conversations & Inbound Integration (workerd runtime)', () => {
       const data = (await res.json()) as { status: string };
       expect(data.status).toBe('confirmation_required');
 
-      // Verify pending clarification was persisted
+      // Verify pending clarification was persisted with interactive text-only buttons
       const clar = await env.DB
         .prepare(
-          `SELECT * FROM pending_clarifications WHERE question LIKE '%Here is the receipt for 500 euros%'`
+          `SELECT * FROM pending_clarifications WHERE candidates_json LIKE '%Here is the receipt for 500 euros%'`
         )
         .first<Record<string, unknown>>();
       expect(clar).toBeDefined();

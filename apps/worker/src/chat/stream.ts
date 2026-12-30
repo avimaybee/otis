@@ -9,7 +9,7 @@
 
 import type { ActivityReadResult, StreamEventName } from '@otis/contracts';
 import { ACTIVITY_BOUNDS } from '@otis/contracts';
-import { checkMembership, verifySession } from '@otis/identity';
+import { verifySessionAndMembership } from '@otis/identity';
 import { ActivityCursorSupersededError, readChatActivity } from './activity.js';
 import { liveChatBus } from './liveBus.js';
 
@@ -25,6 +25,8 @@ export interface StreamOptions {
   maxStreamMs?: number;
   heartbeatMs?: number;
   requestId?: string;
+  /** Pre-verified session/membership timestamp (ms) from the caller to avoid immediate duplicate D1 checks on stream open. */
+  initialVerifiedAt?: number;
 }
 
 const encoder = new TextEncoder();
@@ -72,10 +74,8 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
   const startedAt = now();
   const queryCount = { count: 0 };
   const sessionCache = {
-    sessionVerifiedAt: 0,
-    sessionValid: false,
-    membershipVerifiedAt: 0,
-    membershipValid: false,
+    verifiedAt: options.initialVerifiedAt ?? 0,
+    valid: options.initialVerifiedAt !== undefined,
   };
 
   // Explicit pollIntervalMs is provided in deterministic integration tests
@@ -384,37 +384,25 @@ export function createActivityStream(db: D1Database, options: StreamOptions): Re
 }
 
 
-/** Rechecks session and membership as pure reads with short in-memory cache to prevent WebCrypto SHA-256 and duplicate D1 churn on every heartbeat. */
+/** Rechecks session and membership in one joined read with a 30s cache window. */
 async function verifyStreamMembership(
   db: D1Database,
   options: StreamOptions,
   queryCount: { count: number },
-  cache?: { sessionVerifiedAt: number; sessionValid: boolean; membershipVerifiedAt: number; membershipValid: boolean },
+  cache?: { verifiedAt: number; valid: boolean },
   nowMs: number = Date.now(),
 ): Promise<boolean> {
   if (!options.sessionToken) return false;
-  if (!cache || !cache.sessionValid || nowMs - cache.sessionVerifiedAt > 30_000) {
+  if (!cache || !cache.valid || nowMs - cache.verifiedAt > 30_000) {
     queryCount.count += 1;
-    const verified = await verifySession(db, options.sessionToken);
-    if (!verified || verified.user.id !== options.userId) {
-      if (cache) cache.sessionValid = false;
+    const verified = await verifySessionAndMembership(db, options.sessionToken, options.workspaceId);
+    if (!verified || verified.user.id !== options.userId || !verified.membership) {
+      if (cache) cache.valid = false;
       return false;
     }
     if (cache) {
-      cache.sessionValid = true;
-      cache.sessionVerifiedAt = nowMs;
-    }
-  }
-  if (!cache || !cache.membershipValid || nowMs - cache.membershipVerifiedAt > 30_000) {
-    queryCount.count += 1;
-    const membership = await checkMembership(db, options.workspaceId, options.userId);
-    if (!membership) {
-      if (cache) cache.membershipValid = false;
-      return false;
-    }
-    if (cache) {
-      cache.membershipValid = true;
-      cache.membershipVerifiedAt = nowMs;
+      cache.valid = true;
+      cache.verifiedAt = nowMs;
     }
   }
   return true;

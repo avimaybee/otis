@@ -583,6 +583,7 @@ describe('image attachments in the agent turn (workerd, Slice 3)', () => {
     const handler = new AgentHandler({
       providerAdapter: viewAdapter,
       storage: E.STORAGE,
+      maxRoundsPerSlice: 2,
       limits: { maxDailyActions: 50, maxRoundsPerRun: 10 },
     });
     // Three provider rounds exceed one bounded slice: the second dispatch

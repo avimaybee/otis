@@ -16,7 +16,7 @@ import { formatRecordValueDisplay, readRecordsPage } from '../records/read.js';
 import type { Env } from '../index.js';
 import { publishRetrievalHint } from '../retrieval/index.js';
 import { liveChatBus } from '../chat/liveBus.js';
-import { checkMembership, extractSessionToken, verifySession } from '@otis/identity';
+import { extractSessionToken, verifySessionAndMembership } from '@otis/identity';
 import {
   executeLedgerCommand,
   getWorkspaceRevision,
@@ -54,6 +54,7 @@ export interface RecordsStreamOptions {
   maxStreamMs?: number;
   heartbeatMs?: number;
   requestId?: string;
+  initialVerifiedAt?: number;
 }
 
 function formatRecordsSseEvent(name: RecordsStreamEventName, data: unknown): Uint8Array {
@@ -63,27 +64,18 @@ function formatRecordsSseEvent(name: RecordsStreamEventName, data: unknown): Uin
 async function verifyRecordsStreamMembership(
   db: D1Database,
   options: RecordsStreamOptions,
-  cache: { sessionVerifiedAt: number; sessionValid: boolean; membershipVerifiedAt: number; membershipValid: boolean },
+  cache: { verifiedAt: number; valid: boolean },
   nowMs: number,
 ): Promise<boolean> {
   if (!options.sessionToken) return false;
-  if (!cache.sessionValid || nowMs - cache.sessionVerifiedAt > 30_000) {
-    const verified = await verifySession(db, options.sessionToken);
-    if (!verified || verified.user.id !== options.userId) {
-      cache.sessionValid = false;
+  if (!cache.valid || nowMs - cache.verifiedAt > 30_000) {
+    const verified = await verifySessionAndMembership(db, options.sessionToken, options.workspaceId);
+    if (!verified || verified.user.id !== options.userId || !verified.membership) {
+      cache.valid = false;
       return false;
     }
-    cache.sessionValid = true;
-    cache.sessionVerifiedAt = nowMs;
-  }
-  if (!cache.membershipValid || nowMs - cache.membershipVerifiedAt > 30_000) {
-    const membership = await checkMembership(db, options.workspaceId, options.userId);
-    if (!membership) {
-      cache.membershipValid = false;
-      return false;
-    }
-    cache.membershipValid = true;
-    cache.membershipVerifiedAt = nowMs;
+    cache.valid = true;
+    cache.verifiedAt = nowMs;
   }
   return true;
 }
@@ -101,10 +93,8 @@ export function createRecordsStream(db: D1Database, options: RecordsStreamOption
   let currentRevision = 0;
   const startedAt = now();
   const sessionCache = {
-    sessionVerifiedAt: 0,
-    sessionValid: false,
-    membershipVerifiedAt: 0,
-    membershipValid: false,
+    verifiedAt: options.initialVerifiedAt ?? 0,
+    valid: options.initialVerifiedAt !== undefined,
   };
   let unsubscribeRecords: (() => void) | undefined;
   let unsubscribePresence: (() => void) | undefined;

@@ -145,59 +145,120 @@ export async function getTurnContext(
         .bind(workspaceId, ...termLikes)
     : db.prepare(`SELECT entity_id, alias FROM entity_aliases WHERE 1 = 0`);
 
-  const wave = await db.batch([
-    db.prepare(`SELECT name, business_revision FROM workspaces WHERE id = ?`).bind(workspaceId),
-    db.prepare(
-      `SELECT preferred_language, brief_enabled, brief_local_time, brief_timezone, interpretation_timezone, brief_weekdays, brief_channel
-       FROM member_settings WHERE workspace_id = ? AND user_id = ?`,
-    ).bind(workspaceId, actorUserId),
-    db.prepare(
-      `SELECT cm.id, cm.author_kind, cm.author_user_id, cm.content_text, cm.sequence, cm.created_at,
-              cm.run_id, cm.inbound_message_id, r.status AS origin_run_status, r.executor_kind AS origin_executor_kind
-       FROM chat_messages cm
-       LEFT JOIN agent_runs r ON r.id = cm.run_id AND r.workspace_id = cm.workspace_id AND r.chat_id = cm.chat_id
-       WHERE cm.workspace_id = ? AND cm.chat_id = ?
-         AND cm.sequence < COALESCE((SELECT MIN(anchor.sequence) FROM chat_messages anchor
-           WHERE anchor.workspace_id = ? AND anchor.chat_id = ?
-             AND anchor.run_id = ? AND anchor.author_kind = 'member'), 9223372036854775807)
-       ORDER BY cm.sequence DESC LIMIT ?`,
-    ).bind(workspaceId, chatId ?? '', workspaceId, chatId ?? '', params.runId ?? '', limitTurns),
-    db.prepare(
-      `SELECT id, scope, subject_id, category, content, observed_at, created_at, business_revision
-       FROM memory_entries
-       WHERE workspace_id = ? AND scope = 'workspace' AND status = 'active' ${suppressionClause}
-       ORDER BY observed_at DESC LIMIT ?`,
-    ).bind(workspaceId, limitNotes),
-    db.prepare(
-      `SELECT id, scope, subject_id, category, content, observed_at, created_at, business_revision
-       FROM memory_entries
-       WHERE workspace_id = ? AND scope = 'member_in_workspace' AND subject_id = ? AND status = 'active' ${suppressionClause}
-       ORDER BY observed_at DESC LIMIT ?`,
-    ).bind(workspaceId, actorUserId, limitNotes),
-    entityCandidateStmt,
-    db.prepare(
-      `SELECT scope, subject_key, summary_text, source_manifest_json, built_from_revision
-       FROM memory_summaries
-       WHERE workspace_id = ? AND scope = 'workspace' AND subject_key = '__workspace__'`,
-    ).bind(workspaceId),
-    db.prepare(
-      `SELECT es.field_name, e.name as entity_name
-       FROM entity_state es
-       JOIN entities e ON e.id = es.entity_id
-       WHERE es.workspace_id = ? AND es.state = 'disputed'
-       LIMIT 10`,
-    ).bind(workspaceId),
-    db.prepare(
-      `SELECT provider, status FROM provider_credentials WHERE workspace_id = ? AND provider IN ('gemini', 'opencode_go', 'groq')`
-    ).bind(workspaceId),
-    aliasCandidateStmt,
-    // Workspace roster for member identity: who is talking and who can be
-    // mentioned. One bounded read in the same roundtrip; display names only.
-    db.prepare(
-      `SELECT u.id, u.display_name FROM users u
-       JOIN workspace_users wu ON wu.user_id = u.id
-       WHERE wu.workspace_id = ? LIMIT 50`
-    ).bind(workspaceId),
+  // Start semantic retrieval and latest brief items in parallel with Wave 1
+  // so embedding/Vectorize latency and brief lookup never sit on the critical path.
+  const trimmedSourceText = sourceText.trim();
+  const isBareGreeting = /^(?:yo|hey|hi|hello|sup|wsup|wassup|thanks|thank you|ok|okay|got it|cool|great|bye|good morning|good evening)(?:\s+otis)?[!.,]*$/i.test(trimmedSourceText);
+  const shouldRunSemantic =
+    trimmedSourceText.length >= 12 &&
+    !isBareGreeting &&
+    Boolean(params.retrievalEnv?.RETRIEVAL_INDEX || params.retrievalEnv?.VECTORIZE_TEST_INDEX);
+
+  const semanticPromise = shouldRunSemantic
+    ? retrieveWorkspaceSources(
+        { DB: db, ...params.retrievalEnv },
+        {
+          workspaceId,
+          actorUserId,
+          query: sourceText,
+          kinds: ['memory', 'entity'],
+          limit: 10,
+          vectorCache: params.vectorCache,
+          budgetMs: 450,
+          membershipVerified: true,
+        },
+      ).catch(() => null)
+    : Promise.resolve(null);
+
+  const briefItemsPromise: Promise<DynamicPromptContext['latestBriefItems']> = (async () => {
+    try {
+      const itemRows = (
+        await db
+          .prepare(
+            `SELECT position, title, task_id, entity_id
+             FROM brief_items
+             WHERE brief_id = (
+               SELECT id FROM briefs
+               WHERE workspace_id = ? AND user_id = ?
+               ORDER BY created_at DESC LIMIT 1
+             )
+             ORDER BY position ASC
+             LIMIT 10`,
+          )
+          .bind(workspaceId, actorUserId)
+          .all<{ position: number; title: string; task_id: string | null; entity_id: string | null }>()
+      ).results || [];
+      if (itemRows.length > 0) {
+        return itemRows.map((r) => ({
+          position: r.position,
+          title: r.title,
+          taskId: r.task_id,
+          entityId: r.entity_id,
+        }));
+      }
+    } catch {
+      // If briefs table does not exist or fails, degrade gracefully
+    }
+    return undefined;
+  })();
+
+  const [wave, semanticResults, latestBriefItems] = await Promise.all([
+    db.batch([
+      db.prepare(`SELECT name, business_revision FROM workspaces WHERE id = ?`).bind(workspaceId),
+      db.prepare(
+        `SELECT preferred_language, brief_enabled, brief_local_time, brief_timezone, interpretation_timezone, brief_weekdays, brief_channel
+         FROM member_settings WHERE workspace_id = ? AND user_id = ?`,
+      ).bind(workspaceId, actorUserId),
+      db.prepare(
+        `SELECT cm.id, cm.author_kind, cm.author_user_id, cm.content_text, cm.sequence, cm.created_at,
+                cm.run_id, cm.inbound_message_id, r.status AS origin_run_status, r.executor_kind AS origin_executor_kind
+         FROM chat_messages cm
+         LEFT JOIN agent_runs r ON r.id = cm.run_id AND r.workspace_id = cm.workspace_id AND r.chat_id = cm.chat_id
+         WHERE cm.workspace_id = ? AND cm.chat_id = ?
+           AND cm.sequence < COALESCE((SELECT MIN(anchor.sequence) FROM chat_messages anchor
+             WHERE anchor.workspace_id = ? AND anchor.chat_id = ?
+               AND anchor.run_id = ? AND anchor.author_kind = 'member'), 9223372036854775807)
+         ORDER BY cm.sequence DESC LIMIT ?`,
+      ).bind(workspaceId, chatId ?? '', workspaceId, chatId ?? '', params.runId ?? '', limitTurns),
+      db.prepare(
+        `SELECT id, scope, subject_id, category, content, observed_at, created_at, business_revision
+         FROM memory_entries
+         WHERE workspace_id = ? AND scope = 'workspace' AND status = 'active' ${suppressionClause}
+         ORDER BY observed_at DESC LIMIT ?`,
+      ).bind(workspaceId, limitNotes),
+      db.prepare(
+        `SELECT id, scope, subject_id, category, content, observed_at, created_at, business_revision
+         FROM memory_entries
+         WHERE workspace_id = ? AND scope = 'member_in_workspace' AND subject_id = ? AND status = 'active' ${suppressionClause}
+         ORDER BY observed_at DESC LIMIT ?`,
+      ).bind(workspaceId, actorUserId, limitNotes),
+      entityCandidateStmt,
+      db.prepare(
+        `SELECT scope, subject_key, summary_text, source_manifest_json, built_from_revision
+         FROM memory_summaries
+         WHERE workspace_id = ? AND scope = 'workspace' AND subject_key = '__workspace__'`,
+      ).bind(workspaceId),
+      db.prepare(
+        `SELECT es.field_name, e.name as entity_name
+         FROM entity_state es
+         JOIN entities e ON e.id = es.entity_id
+         WHERE es.workspace_id = ? AND es.state = 'disputed'
+         LIMIT 10`,
+      ).bind(workspaceId),
+      db.prepare(
+        `SELECT provider, status FROM provider_credentials WHERE workspace_id = ? AND provider IN ('gemini', 'opencode_go', 'groq')`
+      ).bind(workspaceId),
+      aliasCandidateStmt,
+      // Workspace roster for member identity: who is talking and who can be
+      // mentioned. One bounded read in the same roundtrip; display names only.
+      db.prepare(
+        `SELECT u.id, u.display_name FROM users u
+         JOIN workspace_users wu ON wu.user_id = u.id
+         WHERE wu.workspace_id = ? LIMIT 50`
+      ).bind(workspaceId),
+    ]),
+    semanticPromise,
+    briefItemsPromise,
   ]);
   const rowsAt = (index: number): Record<string, unknown>[] =>
     ((wave[index] as unknown as { results?: Record<string, unknown>[] }).results ?? []);
@@ -231,10 +292,6 @@ export async function getTurnContext(
   }
 
   // 3. Recent chat transcript for this chat (excluding duplicate of current message).
-  // Member identity: the roster (wave index 10) names the speaker. The
-  // acting member's own turns stay bare — they are unambiguous in an own
-  // chat — while any other member's turns carry their display name so the
-  // model never merges two people into one voice.
   const rosterRows = rowsAt(10) as { id: string; display_name: string }[];
   const rosterNames = new Map<string, string>();
   for (const row of rosterRows) {
@@ -279,66 +336,6 @@ export async function getTurnContext(
     })
     .reverse();
 
-  // 3b. Attachment manifest for the included messages: one bounded query
-  // over the same window (≤50 ids, far under the 100-parameter D1 limit).
-  // Availability is rechecked at hydration time; this never gates text.
-  // Images and documents both ride here so later turns can read prior files
-  // without reupload: images hydrate pixels, documents expose bounded
-  // identities for explicit read_document calls.
-  {
-    const messageIds = recentMessages.map((m) => m.id).slice(0, 50);
-    if (chatId && messageIds.length > 0) {
-      const placeholders = messageIds.map(() => '?').join(', ');
-      const attachmentRows = (
-        await db
-          .prepare(
-            `SELECT a.chat_message_id AS message_id, a.media_id AS media_id, a.position AS position
-             FROM message_image_attachments a
-             WHERE a.workspace_id = ? AND a.chat_message_id IN (${placeholders})
-             ORDER BY a.position ASC`,
-          )
-          .bind(workspaceId, ...messageIds)
-          .all<{ message_id: string; media_id: string; position: number }>()
-      ).results ?? [];
-      const byMessage = new Map<string, Array<{ mediaId: string; position: number }>>();
-      for (const row of attachmentRows) {
-        const list = byMessage.get(row.message_id) ?? [];
-        list.push({ mediaId: row.media_id, position: Number(row.position) });
-        byMessage.set(row.message_id, list);
-      }
-      for (const m of recentMessages) {
-        m.attachments = byMessage.get(m.id) ?? [];
-      }
-      const docRows = (
-        await db
-          .prepare(
-            `SELECT a.chat_message_id AS message_id, a.media_id AS media_id, a.position AS position,
-                    m.filename AS filename, m.state AS state
-             FROM message_document_attachments a
-             JOIN media_objects m ON m.id = a.media_id AND m.workspace_id = a.workspace_id
-             WHERE a.workspace_id = ? AND a.chat_message_id IN (${placeholders})
-             ORDER BY a.position ASC`,
-          )
-          .bind(workspaceId, ...messageIds)
-          .all<{ message_id: string; media_id: string; position: number; filename: string | null; state: string }>()
-      ).results ?? [];
-      const byDocMessage = new Map<string, Array<{ mediaId: string; filename: string; state: string }>>();
-      for (const row of docRows.slice(0, 200)) {
-        const list = byDocMessage.get(row.message_id) ?? [];
-        if (list.length >= 4) continue;
-        list.push({
-          mediaId: row.media_id,
-          filename: String(row.filename ?? row.media_id).slice(0, 200),
-          state: String(row.state ?? 'unknown'),
-        });
-        byDocMessage.set(row.message_id, list);
-      }
-      for (const m of recentMessages) {
-        m.documents = byDocMessage.get(m.id) ?? [];
-      }
-    }
-  }
-
   // 4. Active Memory Notes. Suppression tombstones already filter inside
   // each note query, so no standalone suppression-ID pull is needed.
   const candidateNotesMap = new Map<string, ActiveNoteExcerpt>();
@@ -346,7 +343,6 @@ export async function getTurnContext(
 
   // 4a. Workspace-scoped active notes
   const wsNotes = rowsAt(3);
-
   for (const r of wsNotes) {
     const id = String(r['id']);
     candidateNotesMap.set(id, {
@@ -362,7 +358,6 @@ export async function getTurnContext(
 
   // 4b. Member-in-workspace notes (only for this acting user)
   const memberNotes = rowsAt(4);
-
   for (const r of memberNotes) {
     const id = String(r['id']);
     candidateNotesMap.set(id, {
@@ -376,59 +371,37 @@ export async function getTurnContext(
     });
   }
 
-  // 4c. Entity-scoped notes if entity mentioned: bounded matches, one
-  // UNION ALL roundtrip preserving each entity's own recency cap. Names
-  // match by substring; recorded aliases match the same way (minimum three
-  // characters, so a two-letter alias cannot claim every sentence).
+  // Determine matched entities before Wave 2 so everything runs in one batched roundtrip.
   const MAX_ENTITY_MATCHES = 5;
   const ENTITY_NOTES_EACH = 5;
   const semanticEntityNames = new Map<string, string>();
-  const semanticResults =
-    sourceText && (params.retrievalEnv?.RETRIEVAL_INDEX || params.retrievalEnv?.VECTORIZE_TEST_INDEX)
-      ? await retrieveWorkspaceSources(
-          { DB: db, ...params.retrievalEnv },
-          {
-            workspaceId,
-            actorUserId,
-            query: sourceText,
-            kinds: ['memory', 'entity'],
-            limit: 10,
-            vectorCache: params.vectorCache,
-            budgetMs: 1200,
-          },
-        ).catch(() => null)
-      : null;
+  const matchedEntityIds: string[] = [];
 
   if (sourceText) {
     const entities = (rowsAt(5) as { id: string; name: string }[]);
     const aliases = (rowsAt(9) as { entity_id: string; alias: string }[]);
 
     const lowerText = sourceText.toLowerCase();
-    const matched: { id: string }[] = [];
     const seen = new Set<string>();
     const consider = (id: string) => {
-      if (matched.length >= MAX_ENTITY_MATCHES || seen.has(id)) return;
+      if (matchedEntityIds.length >= MAX_ENTITY_MATCHES || seen.has(id)) return;
       seen.add(id);
-      matched.push({ id });
+      matchedEntityIds.push(id);
     };
 
     const nameMatches = entities
       .filter((ent) => ent.name && lowerText.includes(ent.name.toLowerCase()))
       .map((ent) => ({ id: ent.id, pos: lowerText.indexOf(ent.name.toLowerCase()) }))
       .sort((a, b) => a.pos - b.pos);
-    for (const m of nameMatches) {
-      consider(m.id);
-    }
+    for (const m of nameMatches) consider(m.id);
 
     const aliasMatches = (aliases ?? [])
       .filter((row) => row.alias && row.alias.trim().length >= 3 && lowerText.includes(row.alias.toLowerCase()))
       .map((row) => ({ id: row.entity_id, pos: lowerText.indexOf(row.alias.toLowerCase()) }))
       .sort((a, b) => a.pos - b.pos);
-    for (const m of aliasMatches) {
-      consider(m.id);
-    }
+    for (const m of aliasMatches) consider(m.id);
 
-    if (semanticResults && matched.length < MAX_ENTITY_MATCHES) {
+    if (semanticResults && matchedEntityIds.length < MAX_ENTITY_MATCHES) {
       for (const hit of semanticResults.items) {
         if (hit.sourceKind === 'entity' && hit.entityId) {
           semanticEntityNames.set(hit.entityId, hit.entityName || hit.title);
@@ -436,11 +409,50 @@ export async function getTurnContext(
         }
       }
     }
+  }
 
-    if (matched.length > 0) {
-      const placeholders = matched.map(() => '?').join(', ');
-      const values: unknown[] = [workspaceId, ...matched.map((ent) => ent.id)];
-      const entNotes = ((await db
+  // Wave 2: collapse image attachments, doc attachments, entity notes, and FTS notes into ONE batch.
+  const messageIds = chatId ? recentMessages.map((m) => m.id).slice(0, 50) : [];
+  const ftsQuery = sourceText ? sanitizeFtsQuery(sourceText) : '';
+  const wave2Stmts: D1PreparedStatement[] = [];
+  let imgIdx = -1;
+  let docIdx = -1;
+  let entNotesIdx = -1;
+  let ftsIdx = -1;
+
+  if (messageIds.length > 0) {
+    const placeholders = messageIds.map(() => '?').join(', ');
+    imgIdx = wave2Stmts.length;
+    wave2Stmts.push(
+      db
+        .prepare(
+          `SELECT a.chat_message_id AS message_id, a.media_id AS media_id, a.position AS position
+           FROM message_image_attachments a
+           WHERE a.workspace_id = ? AND a.chat_message_id IN (${placeholders})
+           ORDER BY a.position ASC`,
+        )
+        .bind(workspaceId, ...messageIds),
+    );
+    docIdx = wave2Stmts.length;
+    wave2Stmts.push(
+      db
+        .prepare(
+          `SELECT a.chat_message_id AS message_id, a.media_id AS media_id, a.position AS position,
+                  m.filename AS filename, m.state AS state
+           FROM message_document_attachments a
+           JOIN media_objects m ON m.id = a.media_id AND m.workspace_id = a.workspace_id
+           WHERE a.workspace_id = ? AND a.chat_message_id IN (${placeholders})
+           ORDER BY a.position ASC`,
+        )
+        .bind(workspaceId, ...messageIds),
+    );
+  }
+
+  if (matchedEntityIds.length > 0) {
+    const placeholders = matchedEntityIds.map(() => '?').join(', ');
+    entNotesIdx = wave2Stmts.length;
+    wave2Stmts.push(
+      db
         .prepare(
           `SELECT id, scope, subject_id, category, content, observed_at, created_at, business_revision
            FROM (
@@ -452,67 +464,103 @@ export async function getTurnContext(
            )
            WHERE rn <= ${ENTITY_NOTES_EACH}`,
         )
-        .bind(...values)
-        .all<Record<string, unknown>>()).results || []);
+        .bind(workspaceId, ...matchedEntityIds),
+    );
+  }
 
-      for (const r of entNotes) {
-        const id = String(r['id']);
-        candidateNotesMap.set(id, {
-          id,
-          scope: 'entity',
-          subjectId: String(r['subject_id']),
-          category: String(r['category']),
-          content: String(r['content']),
-          observedAt: String(r['observed_at']),
-          businessRevision: Number(r['business_revision']),
-        });
+  if (ftsQuery) {
+    ftsIdx = wave2Stmts.length;
+    wave2Stmts.push(
+      db
+        .prepare(
+          `SELECT m.id, m.scope, m.subject_id, m.category, m.content, m.observed_at, m.created_at, m.business_revision
+           FROM memory_entries_fts fts
+           JOIN memory_entries m ON m.id = fts.entry_id
+           WHERE m.workspace_id = ? AND m.status = 'active'
+             AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.workspace_id = m.workspace_id AND s.target_memory_id = m.id)
+             AND (m.scope != 'member_in_workspace' OR m.subject_id = ?)
+             AND memory_entries_fts MATCH ?
+           ORDER BY m.observed_at DESC
+           LIMIT 5`,
+        )
+        .bind(workspaceId, actorUserId, ftsQuery),
+    );
+  }
+
+  let wave2Results: D1Result<unknown>[] = [];
+  if (wave2Stmts.length > 0) {
+    try {
+      wave2Results = await db.batch(wave2Stmts);
+    } catch (wave2Err) {
+      // If FTS failed (e.g., index issue), re-run Wave 2 without FTS so attachments & entity notes survive.
+      if (ftsIdx >= 0) {
+        console.warn('FTS memory search fallback:', wave2Err);
+        const withoutFts = wave2Stmts.filter((_, i) => i !== ftsIdx);
+        ftsIdx = -1;
+        wave2Results = withoutFts.length > 0 ? await db.batch(withoutFts) : [];
+      } else {
+        throw wave2Err;
       }
     }
   }
 
-  // 4d. FTS search on active notes (with safe syntax sanitization & fallback).
-  // The member predicate lives inside the query so LIMIT keeps the newest
-  // visible rows instead of rows discarded afterwards; other members'
-  // private notes never enter the candidate set.
-  if (sourceText) {
-    const ftsQuery = sanitizeFtsQuery(sourceText);
-    if (ftsQuery) {
-      try {
-        const ftsRows = (
-          await db
-            .prepare(
-              `SELECT m.id, m.scope, m.subject_id, m.category, m.content, m.observed_at, m.created_at, m.business_revision
-               FROM memory_entries_fts fts
-               JOIN memory_entries m ON m.id = fts.entry_id
-               WHERE m.workspace_id = ? AND m.status = 'active'
-                 AND NOT EXISTS (SELECT 1 FROM memory_suppressions s WHERE s.workspace_id = m.workspace_id AND s.target_memory_id = m.id)
-                 AND (m.scope != 'member_in_workspace' OR m.subject_id = ?)
-                 AND memory_entries_fts MATCH ?
-               ORDER BY m.observed_at DESC
-               LIMIT 5`,
-            )
-            .bind(workspaceId, actorUserId, ftsQuery)
-            .all<Record<string, unknown>>()
-        ).results || [];
+  const wave2At = <T>(idx: number): T[] =>
+    idx >= 0 ? ((wave2Results[idx]?.results ?? []) as T[]) : [];
 
-        for (const r of ftsRows) {
-          const id = String(r['id']);
-          ftsHitIds.add(id);
-          const scope = r['scope'] as 'workspace' | 'entity' | 'member_in_workspace';
-          candidateNotesMap.set(id, {
-            id,
-            scope,
-            subjectId: r['subject_id'] ? String(r['subject_id']) : null,
-            category: String(r['category']),
-            content: String(r['content']),
-            observedAt: String(r['observed_at']),
-            businessRevision: Number(r['business_revision']),
-          });
-        }
-      } catch (ftsErr) {
-        // Safe graceful degradation: malformed query or index availability does not break answering
-        console.warn('FTS memory search fallback:', ftsErr);
-      }
+  if (imgIdx >= 0) {
+    const byMessage = new Map<string, Array<{ mediaId: string; position: number }>>();
+    for (const row of wave2At<{ message_id: string; media_id: string; position: number }>(imgIdx)) {
+      const list = byMessage.get(row.message_id) ?? [];
+      list.push({ mediaId: row.media_id, position: Number(row.position) });
+      byMessage.set(row.message_id, list);
+    }
+    for (const m of recentMessages) m.attachments = byMessage.get(m.id) ?? [];
+  }
+
+  if (docIdx >= 0) {
+    const byDocMessage = new Map<string, Array<{ mediaId: string; filename: string; state: string }>>();
+    for (const row of wave2At<{ message_id: string; media_id: string; position: number; filename: string | null; state: string }>(docIdx).slice(0, 200)) {
+      const list = byDocMessage.get(row.message_id) ?? [];
+      if (list.length >= 4) continue;
+      list.push({
+        mediaId: row.media_id,
+        filename: String(row.filename ?? row.media_id).slice(0, 200),
+        state: String(row.state ?? 'unknown'),
+      });
+      byDocMessage.set(row.message_id, list);
+    }
+    for (const m of recentMessages) m.documents = byDocMessage.get(m.id) ?? [];
+  }
+
+  if (entNotesIdx >= 0) {
+    for (const r of wave2At<Record<string, unknown>>(entNotesIdx)) {
+      const id = String(r['id']);
+      candidateNotesMap.set(id, {
+        id,
+        scope: 'entity',
+        subjectId: String(r['subject_id']),
+        category: String(r['category']),
+        content: String(r['content']),
+        observedAt: String(r['observed_at']),
+        businessRevision: Number(r['business_revision']),
+      });
+    }
+  }
+
+  if (ftsIdx >= 0) {
+    for (const r of wave2At<Record<string, unknown>>(ftsIdx)) {
+      const id = String(r['id']);
+      ftsHitIds.add(id);
+      const scope = r['scope'] as 'workspace' | 'entity' | 'member_in_workspace';
+      candidateNotesMap.set(id, {
+        id,
+        scope,
+        subjectId: r['subject_id'] ? String(r['subject_id']) : null,
+        category: String(r['category']),
+        content: String(r['content']),
+        observedAt: String(r['observed_at']),
+        businessRevision: Number(r['business_revision']),
+      });
     }
   }
 
@@ -652,43 +700,6 @@ export async function getTurnContext(
       },
     };
   });
-
-  // Query latest brief items to resolve ordinal references (e.g. "I did the second one")
-  let latestBriefItems: DynamicPromptContext['latestBriefItems'] = undefined;
-  try {
-    const latestBriefRow = await db
-      .prepare(
-        `SELECT id FROM briefs WHERE workspace_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 1`,
-      )
-      .bind(workspaceId, actorUserId)
-      .first<{ id: string }>();
-
-    if (latestBriefRow?.id) {
-      const itemRows = (
-        await db
-          .prepare(
-            `SELECT position, title, task_id, entity_id
-             FROM brief_items
-             WHERE brief_id = ?
-             ORDER BY position ASC
-             LIMIT 10`,
-          )
-          .bind(latestBriefRow.id)
-          .all<{ position: number; title: string; task_id: string | null; entity_id: string | null }>()
-      ).results || [];
-
-      if (itemRows.length > 0) {
-        latestBriefItems = itemRows.map((r) => ({
-          position: r.position,
-          title: r.title,
-          taskId: r.task_id,
-          entityId: r.entity_id,
-        }));
-      }
-    }
-  } catch {
-    // If briefs table does not exist or fails, degrade gracefully
-  }
 
   // Entity display names for note attribution: combine bounded candidates from wave 1
   // and fetch only missing subject IDs among the included activeNotes.

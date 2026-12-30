@@ -44,4 +44,22 @@ describe('Telegram native Markdown entities', () => {
     expect(splitTelegramMarkdown(unsafe)).toEqual([{text:unsafe,entities:[]}]);
     expect(splitTelegramMarkdown('literal <>& "world"')).toEqual([{text:'literal <>& "world"',entities:[]}]);
   });
+
+  it('renders GFM tables as mobile-scannable cards preserving links and UTF-16 offsets', () => {
+    const md = '| Client | Status | Link |\n| --- | --- | --- |\n| Dan Bakery | Active | [Open](https://example.com/dan) |\n| Nord Studio | Quoted | €500 |';
+    const [part] = splitTelegramMarkdown(md);
+    expect(part!.text).toBe(
+      'Dan Bakery\n• Status: Active\n• Link: Open\n\nNord Studio\n• Status: Quoted\n• Link: €500',
+    );
+    expect(part!.entities.map(e => [e.type, part!.text.slice(e.offset, e.offset + e.length)])).toEqual([
+      ['bold', 'Dan Bakery'],
+      ['bold', 'Status'],
+      ['bold', 'Link'],
+      ['text_link', 'Open'],
+      ['bold', 'Nord Studio'],
+      ['bold', 'Status'],
+      ['bold', 'Link'],
+    ]);
+    expect(part!.entities.find(e => e.type === 'text_link')?.url).toBe('https://example.com/dan');
+  });
 });

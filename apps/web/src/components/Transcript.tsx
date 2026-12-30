@@ -14,6 +14,7 @@ import { MessageDocuments } from './MessageDocuments.js';
 import { DocumentArtifactCard } from './DocumentArtifactCard.js';
 import type { GeneratedDocument, DocumentRevision } from '@otis/contracts';
 import { reduceThinking } from '../api/thinking.js';
+import { api } from '../api/client.js';
 import { dayKeyInZone, formatClockTime, formatDayLabel } from '../i18n/format.js';
 import { transientTextForRun, type TransientPreview } from '../hooks/useActivityStream.js';
 
@@ -440,6 +441,85 @@ const MessageBody = memo(function MessageBody({ message }: { message: ChatMessag
   }
   return <div className="otis-turn__body text-base text-foreground"><Markdown remarkPlugins={[remarkGfm]} components={markdownComponents} skipHtml disallowedElements={['img']}>{message.content_text}</Markdown></div>;
 });
+
+/**
+ * Splits growing streaming markdown into immutable completed blocks plus one
+ * active trailing block. Respects fenced code blocks and keeps GFM tables
+ * unbroken so completed sections render inside React.memo instead of
+ * re-parsing the entire response on every 100ms tick.
+ */
+export function splitStreamingMarkdownBlocks(text: string): { stableBlocks: string[]; activeTail: string } {
+  if (!text || text.length < 240) return { stableBlocks: [], activeTail: text };
+  const lines = text.split('\n');
+  const stableBlocks: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let blockStart = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trimStart();
+    if (!inFence) {
+      const open = /^(```+|~~~+)/.exec(trimmed);
+      if (open) {
+        inFence = true;
+        fenceChar = open[1]![0]!;
+        fenceLen = open[1]!.length;
+        continue;
+      }
+    } else {
+      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(trimmed)) {
+        inFence = false;
+      }
+      continue;
+    }
+
+    if (trimmed === '' && i > blockStart && i < lines.length - 1) {
+      const nextTrimmed = lines[i + 1]!.trimStart();
+      // Keep reference links / footnotes / contiguous tables intact in tail until clearly separated.
+      const isRefLike = /^\[[^\]]+\]:/.test(nextTrimmed);
+      if (!isRefLike) {
+        const blockText = lines.slice(blockStart, i).join('\n');
+        // Never finalize a block containing a footnote/reference link syntax so global defs still resolve.
+        if (blockText.trim().length > 0 && !/\[[^\]]+\]\[[^\]]*\]|\[\^[^\]]+\]/.test(blockText)) {
+          stableBlocks.push(blockText);
+          blockStart = i + 1;
+        }
+      }
+    }
+  }
+
+  // If any block contains reference-link definitions (e.g. `[foo]: https://...`), fall back to single render.
+  if (/(?:^|\n)\[[^\]]+\]:\s+\S/.test(text)) {
+    return { stableBlocks: [], activeTail: text };
+  }
+
+  return {
+    stableBlocks,
+    activeTail: lines.slice(blockStart).join('\n'),
+  };
+}
+
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock({ text }: { text: string }) {
+  return <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents} skipHtml disallowedElements={['img']}>{text}</Markdown>;
+});
+
+export function StreamingMarkdown({ text }: { text: string }) {
+  const { stableBlocks, activeTail } = useMemo(() => splitStreamingMarkdownBlocks(text), [text]);
+  if (stableBlocks.length === 0) {
+    return <MemoMarkdownBlock text={text} />;
+  }
+  return (
+    <>
+      {stableBlocks.map((block, index) => (
+        <MemoMarkdownBlock key={index} text={block} />
+      ))}
+      {activeTail.trim().length > 0 && <MemoMarkdownBlock text={activeTail} />}
+    </>
+  );
+}
 function channelLabel(channel: string): string {
   const normalized = channel.toLowerCase();
   if (normalized === 'whatsapp') return 'WhatsApp';
@@ -696,7 +776,10 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
     }
     return undefined;
   }, [highlightMessageId, messages, loading, loadingOlder, hasOlder, onLoadOlder, onHighlightCleared, scrollRef]);
-  const allRuns = run?.run?.id ? { ...runs, [run.run.id]: run } : runs;
+  const allRuns = useMemo(
+    () => (run?.run?.id ? { ...runs, [run.run.id]: run } : runs),
+    [run, runs],
+  );
   // F12: grouped once per input change; the message map below only looks up.
   const activitiesByRun = useMemo(() => groupActivitiesByRun(activities), [activities]);
   const runTextByRun = useMemo(() => {
@@ -747,20 +830,30 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
   // Canonical cards refresh on document-activity signals (completion,
   // reconnect catch-up, retry) without polling: a new activity re-reads
   // the listing so missed Queue publication still converges.
-  const docActivityCount = activities.reduce(
+  const docActivityCount = useMemo(() => activities.reduce(
     (n, act) => n + (
       act.type === 'document_revision_updated' ||
       (act.type === 'step_finished' && (act.payload as Record<string, unknown> | null)?.step === 'document_revision_updated')
         ? 1 : 0
     ),
     0,
-  );
+  ), [activities]);
+  const hasDocumentSignals = useMemo(() => {
+    if (docActivityCount > 0) return true;
+    if (messages.some((m) => (m.document_media_ids?.length ?? 0) > 0)) return true;
+    if (activities.some((a) => {
+      const tool = (a.payload as { tool_name?: unknown } | null)?.tool_name;
+      return typeof tool === 'string' && tool.startsWith('document_');
+    })) return true;
+    return Object.values(runs).some((r) =>
+      r.steps.some((s) => s.tool_name.startsWith('document_')),
+    );
+  }, [docActivityCount, messages, activities, runs]);
   useEffect(() => {
-    if (!workspaceId || !chatId) return;
+    if (!workspaceId || !chatId || !hasDocumentSignals) return;
     let cancelled = false;
     void (async () => {
       try {
-        const { api } = await import('../api/client.js');
         const list = await api.listChatDocuments(workspaceId, chatId);
         if (cancelled) return;
         const mapped = (list.documents ?? [])
@@ -772,7 +865,7 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
       }
     })();
     return () => { cancelled = true; };
-  }, [workspaceId, chatId, docActivityCount]);
+  }, [workspaceId, chatId, docActivityCount, hasDocumentSignals]);
   const docsByRun = useMemo(() => {
     // Canonical recovery merges per document: the activity payload wins only
     // when it is at least as fresh as the listing; a stale or partial
@@ -1090,10 +1183,10 @@ export function Transcript({ messages, members, currentUserId, steps, run, runs 
                     ? 'Partial response — stopped.'
                     : 'Partial response — Otis could not finish.'}
                 </p>
-                <Markdown remarkPlugins={[remarkGfm]} components={markdownComponents} skipHtml disallowedElements={['img']}>{streamText}</Markdown>
+                <StreamingMarkdown text={streamText} />
               </div>
             ) : (
-              <div className="otis-turn__body otis-streamed text-base text-foreground" aria-live="off"><Markdown remarkPlugins={[remarkGfm]} components={markdownComponents} skipHtml disallowedElements={['img']}>{streamText}</Markdown></div>
+              <div className="otis-turn__body otis-streamed text-base text-foreground" aria-live="off"><StreamingMarkdown text={streamText} /></div>
             ));})()}</>}
           </div>;
         })}
@@ -1168,17 +1261,42 @@ export function activityToSteps(activities: PublicActivity[], runActions: RunDet
 export function stepsFromRun(run: RunDetailResponse, activities: PublicActivity[]): WorkingStep[] {
   const tools = run.steps.filter(step => step.tool_name !== 'turn:agent' && step.tool_name !== 'checkpoint' && !step.tool_name?.startsWith('turn:'));
   if (!tools.length) return activityToSteps(activities, run.actions);
-  return tools.map(step => {
+  const existingIndexes = new Set(tools.map(step => step.step_index));
+  const finishedByIndex = new Map<number, WorkingStep['state']>();
+  for (const act of activities) {
+    if (act.type !== 'step_finished') continue;
+    const p = act.payload as { step_index?: unknown; status?: unknown } | null;
+    if (typeof p?.step_index === 'number' && typeof p?.status === 'string') {
+      finishedByIndex.set(p.step_index, p.status as WorkingStep['state']);
+    }
+  }
+  const base: WorkingStep[] = tools.map(step => {
     const receipt = run.actions.find(action => action.action_id === step.action_id && ['applied', 'already_applied'].includes(action.result_status));
     const undone = activities.some(item => item.type === 'action_reverted' && (item.payload as { action_id?: string }).action_id === step.action_id);
     const label = stepLabel(step.tool_name, receipt?.summary);
     const summary = receipt?.summary && label.includes(receipt.summary) ? null : (receipt?.summary ?? null);
+    const liveFinished = finishedByIndex.get(step.step_index);
+    const state: WorkingStep['state'] = undone
+      ? 'undone'
+      : step.status === 'planned'
+        ? (liveFinished ?? (activities.some(item => item.type === 'step_started' && (item.payload as { step_index?: number }).step_index === step.step_index) ? 'running' : 'queued'))
+        : step.status;
     return {
       id: String(step.step_index),
       label,
-      state: undone ? 'undone' : step.status === 'planned' ? (activities.some(item => item.type === 'step_started' && (item.payload as { step_index?: number }).step_index === step.step_index) ? 'running' : 'queued') : step.status,
+      state,
       actionId: receipt?.action_id,
       summary,
     };
   });
+  // Overlay live step_started/step_finished activities for step_indexes not yet hydrated on run.steps.
+  const liveExtras = activities.filter(act => {
+    if (act.type !== 'step_started' && act.type !== 'step_finished') return false;
+    const idx = (act.payload as { step_index?: unknown } | null)?.step_index;
+    return typeof idx === 'number' && !existingIndexes.has(idx);
+  });
+  if (liveExtras.length > 0) {
+    base.push(...activityToSteps(liveExtras, run.actions));
+  }
+  return base;
 }

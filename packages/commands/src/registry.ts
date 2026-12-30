@@ -57,6 +57,22 @@ export const COMMAND_REGISTRY: readonly CommandDefinition[] = [
     surfaces: ['web', 'telegram'],
   },
   {
+    name: 'new',
+    summary: 'Start a fresh conversation.',
+    usage: '/new',
+    available: true,
+    deterministic: true,
+    surfaces: ['telegram'],
+  },
+  {
+    name: 'status',
+    summary: 'Show workspace, model, and open work summary.',
+    usage: '/status',
+    available: true,
+    deterministic: true,
+    surfaces: ['web', 'telegram'],
+  },
+  {
     name: 'help',
     summary: 'List the available commands.',
     usage: '/help',

@@ -7,7 +7,7 @@ import { RouterProvider } from '@tanstack/react-router';
 import { SessionContext, createAppRouter } from '../src/router.js';
 import { TestQueryProvider } from './query.js';
 import { resetOutboxForTests } from '../src/api/outbox.js';
-import { api } from '../src/api/client.js';
+import { api, ApiError } from '../src/api/client.js';
 import * as stream from '../src/hooks/useActivityStream.js';
 
 // @ts-expect-error React act flag
@@ -67,6 +67,7 @@ function setVisibility(state: 'visible' | 'hidden') {
 }
 
 function mockChatApis() {
+  vi.spyOn(api, 'chatSnapshot').mockRejectedValue(new ApiError(404, 'not_found', 'API endpoint not found.'));
   vi.spyOn(api, 'listChats').mockResolvedValue({ chats: [makeChat('chat_vis')] });
   vi.spyOn(api, 'commands').mockResolvedValue({ surface: 'web', commands: [] } as never);
   vi.spyOn(api, 'models').mockResolvedValue({ models: [], current_command_key: null, default_command_key: null } as never);

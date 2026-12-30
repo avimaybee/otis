@@ -1,6 +1,9 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Drawer } from 'vaul';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Chat } from '@otis/contracts';
+
+const MobileHistoryDrawer = lazy(() =>
+  import('./MobileHistoryDrawer.js').then((m) => ({ default: m.MobileHistoryDrawer })),
+);
 import { dayKeyInZone } from '../i18n/format.js';
 import {
   CloseIcon,
@@ -16,7 +19,6 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { ChoiceSelect } from './ui/select.js';
 import { Button } from './ui/button.js';
 import { Input } from './ui/input.js';
-import { useOverlayHistory } from './overlay-history.js';
 
 export interface HistoryNavProps {
   userId?: string;
@@ -444,77 +446,14 @@ export function HistoryNav(props: HistoryNavProps) {
   );
 
   return isDrawer ? (
-    <HistoryDrawer open={props.open ?? false} onClose={() => props.onClose?.()} initialFocus={closeButton}>
-      {content}
-    </HistoryDrawer>
+    props.open ? (
+      <Suspense fallback={null}>
+        <MobileHistoryDrawer open={props.open} onClose={() => props.onClose?.()} initialFocus={closeButton}>
+          {content}
+        </MobileHistoryDrawer>
+      </Suspense>
+    ) : null
   ) : (
     content
-  );
-}
-
-/**
- * Mobile history drawer on the Vaul primitive with the approved drawer
- * recipe. Focus trap, Escape, backdrop/slide dismissal and return focus
- * come from the shared Vaul/Radix behavior; Back handling and marker
- * ownership come from the single shared overlay-history hook also used by
- * Overlay dialogs. No parallel native-dialog drawer beside it.
- */
-function HistoryDrawer({
-  open,
-  onClose,
-  initialFocus,
-  children,
-}: {
-  open: boolean;
-  onClose: () => void;
-  initialFocus?: RefObject<HTMLElement | null>;
-  children: ReactNode;
-}) {
-  useOverlayHistory('History', open, onClose);
-  const previousRef = useRef<HTMLElement | null>(null);
-  const wasOpenRef = useRef(false);
-  useEffect(() => {
-    if (open) {
-      previousRef.current = document.activeElement as HTMLElement | null;
-      wasOpenRef.current = true;
-      return;
-    }
-    if (wasOpenRef.current) {
-      wasOpenRef.current = false;
-      const previous = previousRef.current;
-      previousRef.current = null;
-      try {
-        previous?.focus?.();
-      } catch {
-        /* Focus return is best-effort. */
-      }
-    }
-  }, [open]);
-  return (
-    <Drawer.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) onClose();
-      }}
-      modal
-      direction="left"
-    >
-      <Drawer.Portal>
-        <Drawer.Overlay className="otis-drawer-scrim" />
-        <Drawer.Content
-          className="otis-drawer"
-          aria-describedby={undefined}
-          onOpenAutoFocus={(event) => {
-            if (initialFocus?.current) {
-              event.preventDefault();
-              initialFocus.current.focus();
-            }
-          }}
-        >
-          <Drawer.Title className="otis-visually-hidden">History</Drawer.Title>
-          {children}
-        </Drawer.Content>
-      </Drawer.Portal>
-    </Drawer.Root>
   );
 }

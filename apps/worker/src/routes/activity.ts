@@ -28,6 +28,25 @@ export async function handleGetActivity(
   chatId: string,
   requestId: string,
 ): Promise<Response> {
+  const url = new URL(request.url);
+  const afterRaw = url.searchParams.get('after');
+  const after = afterRaw === null ? 0 : Number(afterRaw);
+  if (!Number.isSafeInteger(after) || after < 0 || (afterRaw !== null && !/^\d+$/.test(afterRaw))) {
+    return jsonError(422, 'validation_error', 'after must be a non-negative integer cursor.', requestId);
+  }
+
+  // When forwarding SSE to the WorkspaceActor, skip duplicate outer auth/chat
+  // checks — the actor validates session, membership, and chat existence once.
+  if (url.searchParams.get('stream') === 'sse' && env.WORKSPACE_ACTOR) {
+    const token = extractSessionToken(request);
+    if (!token) {
+      return jsonError(401, 'unauthorized', 'Session token missing or expired.', requestId);
+    }
+    const actorId = env.WORKSPACE_ACTOR.idFromName(workspaceId);
+    const stub = env.WORKSPACE_ACTOR.get(actorId);
+    return stub.fetch(request);
+  }
+
   const scope = await requireWorkspaceScope(request, env.DB, workspaceId, requestId);
   if (scope instanceof Response) return scope;
 
@@ -36,22 +55,10 @@ export async function handleGetActivity(
     return jsonError(404, 'not_found', 'Chat not found in this workspace.', requestId);
   }
 
-  const url = new URL(request.url);
-  const afterRaw = url.searchParams.get('after');
-  const after = afterRaw === null ? 0 : Number(afterRaw);
-  if (!Number.isSafeInteger(after) || after < 0 || (afterRaw !== null && !/^\d+$/.test(afterRaw))) {
-    return jsonError(422, 'validation_error', 'after must be a non-negative integer cursor.', requestId);
-  }
-
   if (url.searchParams.get('stream') === 'sse') {
     const token = extractSessionToken(request);
     if (!token) {
       return jsonError(401, 'unauthorized', 'Session token missing or expired.', requestId);
-    }
-    if (env.WORKSPACE_ACTOR) {
-      const actorId = env.WORKSPACE_ACTOR.idFromName(workspaceId);
-      const stub = env.WORKSPACE_ACTOR.get(actorId);
-      return stub.fetch(request);
     }
     return createActivityStream(env.DB, {
       workspaceId,
@@ -60,6 +67,7 @@ export async function handleGetActivity(
       sessionToken: token,
       userId: scope.user.id,
       requestId,
+      initialVerifiedAt: Date.now(),
     });
   }
 

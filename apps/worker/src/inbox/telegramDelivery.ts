@@ -749,10 +749,11 @@ export interface TelegramBotCommand {
 }
 
 export const OTIS_TELEGRAM_COMMANDS: TelegramBotCommand[] = [
+  { command: 'today', description: 'Show your due work' },
   { command: 'new', description: 'Start a new conversation' },
-  { command: 'undo', description: 'Undo the latest change' },
   { command: 'model', description: 'View or switch model' },
   { command: 'thinking', description: 'View or set thinking level' },
+  { command: 'undo', description: 'Undo the latest change' },
   { command: 'workspace', description: 'Switch active workspace' },
   { command: 'export', description: 'Download spreadsheet snapshot' },
   { command: 'status', description: 'Check assistant status' },
@@ -906,6 +907,8 @@ export async function sendTelegramMessageDraft(
 export interface TelegramDraftPreview {
   /** Feeds full round text; internally coalesced to at most one send per window. */
   update: (roundIndex: number, roundText: string) => void;
+  /** Optional humanized live status while tools run before any answer text arrives. */
+  updateStatus: (label: string) => void;
   /** Stop publishing; do not create a new empty Thinking placeholder. */
   stop: () => Promise<void>;
 }
@@ -933,16 +936,46 @@ export function createTelegramDraftPreview(params: {
   if (!isPrivateTelegramChatId(params.telegramChatId)) return null;
   const fetchFn = params.fetchFn ?? fetch;
   const now = params.now ?? (() => Date.now());
-  const windowMs = params.windowMs ?? 2500;
+  const windowMs = params.windowMs ?? 700;
   const draftId = draftIdForRun(params.runId);
   const rounds = new Map<number, string>();
   let lastSentAt = 0;
   let lastSentText: string | null = null;
+  let showingStatus = false;
   let stopped = false;
   let inFlight: AbortController | null = null;
+  let trailingTimer: ReturnType<typeof setTimeout> | null = null;
 
   const joined = (): string =>
     [...rounds.keys()].sort((left, right) => left - right).map((round) => rounds.get(round) ?? '').join('');
+
+  const clearTrailing = (): void => {
+    if (trailingTimer !== null) {
+      clearTimeout(trailingTimer);
+      trailingTimer = null;
+    }
+  };
+
+  const dispatchDraft = (text: string, isStatus: boolean): void => {
+    clearTrailing();
+    lastSentAt = now();
+    lastSentText = text;
+    showingStatus = isStatus;
+    inFlight?.abort();
+    inFlight = new AbortController();
+    void sendTelegramMessageDraft(params.botToken, params.telegramChatId, draftId, text, fetchFn, 5000, inFlight.signal);
+  };
+
+  const scheduleTrailingText = (delayMs: number): void => {
+    if (trailingTimer !== null || stopped) return;
+    trailingTimer = setTimeout(() => {
+      trailingTimer = null;
+      if (stopped) return;
+      const full = joined();
+      if (!full.trim() || full === lastSentText) return;
+      dispatchDraft(full, false);
+    }, Math.max(10, delayMs));
+  };
 
   return {
     update: (roundIndex, roundText) => {
@@ -950,15 +983,25 @@ export function createTelegramDraftPreview(params: {
       rounds.set(roundIndex, roundText);
       const full = joined();
       if (!full.trim() || full === lastSentText) return;
+      const elapsed = now() - lastSentAt;
+      // Bypass cooldown when transitioning from a tool status label to real answer text.
+      if (showingStatus || elapsed >= windowMs) {
+        dispatchDraft(full, false);
+      } else {
+        scheduleTrailingText(windowMs - elapsed);
+      }
+    },
+    updateStatus: (label) => {
+      if (stopped) return;
+      if (joined().trim()) return;
+      const clean = label.trim().slice(0, 120);
+      if (!clean || clean === lastSentText) return;
       if (now() - lastSentAt < windowMs) return;
-      lastSentAt = now();
-      lastSentText = full;
-      inFlight?.abort();
-      inFlight = new AbortController();
-      void sendTelegramMessageDraft(params.botToken, params.telegramChatId, draftId, full, fetchFn, 5000, inFlight.signal);
+      dispatchDraft(clean, true);
     },
     stop: async () => {
       stopped = true;
+      clearTrailing();
       rounds.clear();
       // Telegram expires drafts itself and the committed final is sent by
       // the durable outbox. Empty text would instead start a fresh Thinking
@@ -1078,6 +1121,21 @@ export async function deliverTelegramOutbox(
   const scopeClause = options.workspaceId ? 'AND workspace_id = ?' : '';
   const scopeBinds = options.workspaceId ? [options.workspaceId] : [];
 
+  // O(1) indexed early-exit for scoped workspace calls (e.g. web turns that
+  // never enqueue Telegram deliveries): avoids stale UPDATE + correlated
+  // subqueries + wake scan when nothing is pending or sending.
+  if (options.workspaceId) {
+    const anyRow = await db
+      .prepare(
+        `SELECT 1 AS has_row FROM outbox
+         WHERE destination = 'telegram' AND status IN ('pending', 'sending') AND workspace_id = ?
+         LIMIT 1`,
+      )
+      .bind(options.workspaceId)
+      .first();
+    if (!anyRow) return summary;
+  }
+
   // Stale sending rows with no recorded result: outcome_unknown, never resend.
   const staleCutoff = new Date(new Date(clock()).getTime() - TELEGRAM_STALE_SENDING_SECONDS * 1000).toISOString();
   await db
@@ -1151,37 +1209,36 @@ export async function deliverTelegramOutbox(
     // them eligible in their pre-claim SELECT.
     const claimedAt = clock();
     const claimPacingCutoff = new Date(new Date(claimedAt).getTime() - TELEGRAM_SEND_PACING_MS).toISOString();
-    const claimed = await db
-      .prepare(
-        `UPDATE outbox SET status = 'sending', claimed_by = ?, last_attempt_at = ?, attempt_count = attempt_count + 1, updated_at = ?
-         WHERE id = ? AND status = 'pending'
-           AND (next_retry_at IS NULL OR next_retry_at <= ?)
-           AND attempt_count < max_attempts
-           AND NOT EXISTS (
-             SELECT 1 FROM outbox busy
-             WHERE busy.destination = 'telegram' AND busy.status = 'sending'
-               AND busy.id <> outbox.id
-               AND json_extract(busy.payload_json, '$.telegram_chat_id')
-                 = json_extract(outbox.payload_json, '$.telegram_chat_id')
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM outbox recent
-             WHERE recent.destination = 'telegram'
-               AND recent.id <> outbox.id
-               AND recent.last_attempt_at IS NOT NULL
-               AND recent.last_attempt_at > ?
-               AND json_extract(recent.payload_json, '$.telegram_chat_id')
-                 = json_extract(outbox.payload_json, '$.telegram_chat_id')
-           )`,
-      )
-      .bind(claimId, claimedAt, claimedAt, id, claimedAt, claimPacingCutoff)
-      .run();
-    if ((claimed.meta.changes ?? 0) !== 1) continue;
-    // Attempt count from the live row, never the stale pre-claim SELECT.
-    const attempts = Number(
-      (await db.prepare(`SELECT attempt_count FROM outbox WHERE id = ?`).bind(id).first<{ attempt_count: number }>())
-        ?.attempt_count ?? 1,
-    );
+    const claimedBatch = await db.batch([
+      db
+        .prepare(
+          `UPDATE outbox SET status = 'sending', claimed_by = ?, last_attempt_at = ?, attempt_count = attempt_count + 1, updated_at = ?
+           WHERE id = ? AND status = 'pending'
+             AND (next_retry_at IS NULL OR next_retry_at <= ?)
+             AND attempt_count < max_attempts
+             AND NOT EXISTS (
+               SELECT 1 FROM outbox busy
+               WHERE busy.destination = 'telegram' AND busy.status = 'sending'
+                 AND busy.id <> outbox.id
+                 AND json_extract(busy.payload_json, '$.telegram_chat_id')
+                   = json_extract(outbox.payload_json, '$.telegram_chat_id')
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM outbox recent
+               WHERE recent.destination = 'telegram'
+                 AND recent.id <> outbox.id
+                 AND recent.last_attempt_at IS NOT NULL
+                 AND recent.last_attempt_at > ?
+                 AND json_extract(recent.payload_json, '$.telegram_chat_id')
+                   = json_extract(outbox.payload_json, '$.telegram_chat_id')
+             )
+           RETURNING attempt_count`,
+        )
+        .bind(claimId, claimedAt, claimedAt, id, claimedAt, claimPacingCutoff),
+    ]);
+    const claimedRow = ((claimedBatch[0]?.results ?? [])[0] as { attempt_count?: number } | undefined) ?? null;
+    if (!claimedRow && (claimedBatch[0]?.meta?.changes ?? 0) !== 1) continue;
+    const attempts = Number(claimedRow?.attempt_count ?? 1);
     const maxAttempts = Number(row['max_attempts'] ?? 3);
 
     // Re-resolve identity, membership, chat and destination right before
@@ -1191,16 +1248,19 @@ export async function deliverTelegramOutbox(
     // binding that could have gone stale, and the destination below is
     // still revalidated against the original source.
     if (payload.workspace_id && payload.user_id) {
-      const member = await db
-        .prepare(`SELECT 1 FROM workspace_users WHERE workspace_id = ? AND user_id = ?`)
-        .bind(payload.workspace_id, payload.user_id)
-        .first();
-      const chatOk = payload.chat_id
-        ? await db
-          .prepare(`SELECT 1 FROM chats WHERE id = ? AND workspace_id = ? AND author_user_id = ?`)
-          .bind(payload.chat_id, payload.workspace_id, payload.user_id)
-          .first()
-        : null;
+      const checkStmts: D1PreparedStatement[] = [
+        db
+          .prepare(`SELECT 1 AS ok FROM workspace_users WHERE workspace_id = ? AND user_id = ?`)
+          .bind(payload.workspace_id, payload.user_id),
+        payload.chat_id
+          ? db
+              .prepare(`SELECT 1 AS ok FROM chats WHERE id = ? AND workspace_id = ? AND author_user_id = ?`)
+              .bind(payload.chat_id, payload.workspace_id, payload.user_id)
+          : db.prepare(`SELECT 1 AS ok`),
+      ];
+      const checkResults = await db.batch(checkStmts);
+      const member = (checkResults[0]?.results ?? [])[0] ?? null;
+      const chatOk = (checkResults[1]?.results ?? [])[0] ?? null;
       if (!member || (payload.chat_id && !chatOk)) {
         await db
           .prepare(`UPDATE outbox SET status = 'cancelled', last_error = ?, updated_at = ? WHERE id = ? AND status = 'sending' AND claimed_by = ?`)
@@ -1242,17 +1302,6 @@ export async function deliverTelegramOutbox(
       }
       sendChatId = resolved.target.telegramChatId;
     } else if (payload.workspace_id && payload.user_id) {
-      const member = await db
-        .prepare(`SELECT 1 FROM workspace_users WHERE workspace_id = ? AND user_id = ?`)
-        .bind(payload.workspace_id, payload.user_id)
-        .first();
-      if (!member) {
-        await db
-          .prepare(`UPDATE outbox SET status = 'cancelled', last_error = ?, updated_at = ? WHERE id = ? AND status = 'sending' AND claimed_by = ?`)
-          .bind('Workspace membership revoked since this delivery was queued', clock(), id, claimId)
-          .run();
-        continue;
-      }
       const target = await resolveTelegramTarget(db, payload.source_message_id);
       if (
         !target ||

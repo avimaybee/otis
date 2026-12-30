@@ -21,14 +21,32 @@ import type { LedgerCommandContext, LedgerProjectionState, CoverageScope, Projec
 import { handleLinkAttachment, handleUnlinkAttachment, handleUpdateAttachment } from '../commands/attachments.js';
 import { handleChangeReminderRule } from '../commands/reminderRules.js';
 import { FULL_PROJECTION_COVERAGE } from '../types.js';
-import { expandCanonicalProjectionState, getActionReceipt, getBusinessProjectionState, getEntityInteractions, getFieldProjectionState, getInteractionProjectionState, getLogEventProjectionState, getRecordsProjectionState, getWorkspaceProjectionState, getWorkspaceRevision, recordsScopeFor } from './queries.js';
+import {
+  expandCanonicalProjectionState,
+  getBusinessProjectionState,
+  getCreateEntityProjectionState,
+  getCreateTaskProjectionState,
+  getDraftProjectionState,
+  getEntityInteractions,
+  getFieldProjectionState,
+  getForgetMemoryProjectionState,
+  getInteractionProjectionState,
+  getLogEventProjectionState,
+  getRecordsProjectionState,
+  getRememberContextProjectionState,
+  getRenameEntityProjectionState,
+  getUpdateTaskProjectionState,
+  getWorkspaceProjectionState,
+  getWorkspaceRevision,
+  recordsScopeFor,
+} from './queries.js';
 import { businessDetailStatements, hydrateBusinessDetails } from './business.js';
 import { ENTITY_FAMILY_SQL, familyBinds } from './canonical.js';
 import { reduceBusinessDetails } from '../reducers/business.js';
 import { handleChangeContact } from '../commands/contacts.js';
 import { handleMergeEntities } from '../commands/mergeEntity.js';
 import { handleCreateEntity } from '../commands/createEntity.js';
-import { handleRenameEntity } from '../commands/renameEntity.js';
+import { handleRenameEntity, handleAddAlias } from '../commands/renameEntity.js';
 import { handleDeleteEntity } from '../commands/deleteEntity.js';
 import { handleReviseInteraction, handleRemoveInteraction } from '../commands/interactions.js';
 import { handleSetField } from '../commands/setField.js';
@@ -1124,23 +1142,65 @@ export async function executeLedgerCommand<TArgs>(
   const now = new Date().toISOString();
   const payloadHash = await computeHash(JSON.stringify({ commandName, args }));
 
-  // 1. Idempotency Check: look up existing action receipt
-  const existingReceipt = await getActionReceipt(db, context.workspace_id, context.action_id);
-  if (existingReceipt) {
-    if (existingReceipt.payload_hash === payloadHash) {
+  // 1–4. Batched pre-read: action receipt, workspace revision, optional source
+  // channel, and optional run chat_id execute in ONE D1 roundtrip.
+  const preStmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `SELECT id, workspace_id, action_id, payload_hash, command_name, result_status, result_json,
+                actor_kind, actor_user_id, source_message_id, source_job_id, run_id, step_id,
+                committed_revision, created_at
+         FROM action_receipts WHERE workspace_id = ? AND action_id = ?`,
+      )
+      .bind(context.workspace_id, context.action_id),
+    db
+      .prepare(
+        `SELECT business_revision, last_event_sequence, lease_fence, lease_expires_at
+         FROM workspaces WHERE id = ?`,
+      )
+      .bind(context.workspace_id),
+  ];
+  const msgPreIdx = context.source_message_id ? preStmts.length : -1;
+  if (context.source_message_id) {
+    preStmts.push(
+      db
+        .prepare(`SELECT channel, user_id FROM messages_in WHERE id = ? AND workspace_id = ?`)
+        .bind(context.source_message_id, context.workspace_id),
+    );
+  }
+  const runPreIdx = !context.chat_id && context.run_id ? preStmts.length : -1;
+  if (!context.chat_id && context.run_id) {
+    preStmts.push(
+      db
+        .prepare(`SELECT chat_id FROM agent_runs WHERE id = ? AND workspace_id = ?`)
+        .bind(context.run_id, context.workspace_id),
+    );
+  }
+  const preBatch = await db.batch(preStmts);
+  const preRow = (idx: number): Record<string, unknown> | undefined =>
+    ((preBatch[idx] as unknown as { results?: Record<string, unknown>[] }).results ?? [])[0];
+
+  // 1. Idempotency Check: inspect existing action receipt
+  const receiptRow = preRow(0);
+  if (receiptRow) {
+    const existingPayloadHash = String(receiptRow['payload_hash']);
+    const existingResultStatus = String(receiptRow['result_status']);
+    const existingResultJson = String(receiptRow['result_json']);
+    const existingCommittedRev = Number(receiptRow['committed_revision']);
+    if (existingPayloadHash === payloadHash) {
       // Identical retry: return the recorded result
       try {
-        const parsed = JSON.parse(existingReceipt.result_json) as CommandResult;
+        const parsed = JSON.parse(existingResultJson) as CommandResult;
         return {
           ...parsed,
-          status: existingReceipt.result_status === 'needs_clarification' ? 'needs_clarification' : 'already_applied',
+          status: existingResultStatus === 'needs_clarification' ? 'needs_clarification' : 'already_applied',
           action_id: context.action_id,
         };
       } catch {
         return {
           status: 'already_applied',
           action_id: context.action_id,
-          committed_revision: existingReceipt.committed_revision,
+          committed_revision: existingCommittedRev,
         };
       }
     }
@@ -1156,15 +1216,21 @@ export async function executeLedgerCommand<TArgs>(
     };
   }
 
-  // 2. Load workspace revision metadata
-  const wsMeta = await getWorkspaceRevision(db, context.workspace_id);
-  if (!wsMeta) {
+  // 2. Workspace revision metadata
+  const wsRow = preRow(1);
+  if (!wsRow) {
     return {
       status: 'rejected',
       action_id: context.action_id,
       error: { code: 'not_found', message: `Workspace '${context.workspace_id}' not found.` },
     };
   }
+  const wsMeta = {
+    business_revision: Number(wsRow['business_revision'] || 0),
+    last_event_sequence: Number(wsRow['last_event_sequence'] || 0),
+    lease_fence: Number(wsRow['lease_fence'] || 0),
+    lease_expires_at: wsRow['lease_expires_at'] ? String(wsRow['lease_expires_at']) : null,
+  };
 
   // 3. Stale revision check before executing handler
   if (context.expected_business_revision !== wsMeta.business_revision) {
@@ -1194,25 +1260,19 @@ export async function executeLedgerCommand<TArgs>(
     };
   }
 
-  // 4. Resolve source channel and effective chat ID
+  // 4. Resolve source channel and effective chat ID from batched reads
   let effectiveChannel: 'web' | 'telegram' | 'system' =
     context.source_channel || (context.actor.kind === 'system' ? 'system' : 'web');
-  if (context.source_message_id) {
-    const msgRow = await db
-      .prepare(`SELECT channel, user_id FROM messages_in WHERE id = ? AND workspace_id = ?`)
-      .bind(context.source_message_id, context.workspace_id)
-      .first<Record<string, unknown>>();
+  if (msgPreIdx >= 0) {
+    const msgRow = preRow(msgPreIdx);
     if (msgRow && msgRow['channel']) {
       effectiveChannel = msgRow['channel'] as 'web' | 'telegram' | 'system';
     }
   }
 
   let effectiveChatId: string | null = context.chat_id || null;
-  if (!effectiveChatId && context.run_id) {
-    const runRow = await db
-      .prepare(`SELECT chat_id FROM agent_runs WHERE id = ? AND workspace_id = ?`)
-      .bind(context.run_id, context.workspace_id)
-      .first<Record<string, unknown>>();
+  if (runPreIdx >= 0) {
+    const runRow = preRow(runPreIdx);
     if (runRow && runRow['chat_id']) {
       effectiveChatId = String(runRow['chat_id']);
     }
@@ -1269,6 +1329,42 @@ export async function executeLedgerCommand<TArgs>(
       attachmentState.coverage.interactions = root.coverage.interactions;
     }
   }
+  const simpleTargeted = (() => {
+    const a = (args && typeof args === 'object' ? args : {}) as Record<string, unknown>;
+    if (handler === (handleCreateTask as AnyCommandHandler)) {
+      return Promise.resolve(getCreateTaskProjectionState());
+    }
+    if (handler === (handleUpdateTask as AnyCommandHandler) && typeof a['task_id'] === 'string' && a['task_id']) {
+      return getUpdateTaskProjectionState(db, context.workspace_id, a['task_id']);
+    }
+    if (handler === (handleRecordDraft as AnyCommandHandler)) {
+      const draftId = typeof a['draft_id'] === 'string' && a['draft_id'] ? a['draft_id'] : null;
+      return getDraftProjectionState(db, context.workspace_id, draftId, true);
+    }
+    if (handler === (handleMarkMessageSent as AnyCommandHandler) && typeof a['draft_id'] === 'string' && a['draft_id']) {
+      return getDraftProjectionState(db, context.workspace_id, a['draft_id'], false);
+    }
+    if (handler === (handleRememberContext as AnyCommandHandler)) {
+      return getRememberContextProjectionState(db, context.workspace_id, {
+        scope: typeof a['scope'] === 'string' ? a['scope'] : undefined,
+        subjectId: typeof a['subject_id'] === 'string' ? a['subject_id'] : null,
+        supersedesMemoryId: typeof a['supersedes_memory_id'] === 'string' ? a['supersedes_memory_id'] : null,
+      });
+    }
+    if (handler === (handleForgetMemory as AnyCommandHandler) && typeof a['memory_id'] === 'string' && a['memory_id']) {
+      return getForgetMemoryProjectionState(db, context.workspace_id, a['memory_id']);
+    }
+    if (handler === (handleCreateEntity as AnyCommandHandler)) {
+      return getCreateEntityProjectionState(db, context.workspace_id);
+    }
+    if (handler === (handleRenameEntity as AnyCommandHandler) && typeof a['entity_id'] === 'string' && a['entity_id'] && typeof a['new_name'] === 'string') {
+      return getRenameEntityProjectionState(db, context.workspace_id, a['entity_id'], a['new_name']);
+    }
+    if (handler === (handleAddAlias as AnyCommandHandler) && typeof a['entity_id'] === 'string' && a['entity_id'] && typeof a['alias'] === 'string') {
+      return getRenameEntityProjectionState(db, context.workspace_id, a['entity_id'], a['alias']);
+    }
+    return null;
+  })();
   const targeted = ruleState ?? attachmentState ?? (businessIds ? await getBusinessProjectionState(db, context.workspace_id, businessIds, handler === (handleMergeEntities as AnyCommandHandler)) : footprint
     ? await getFieldProjectionState(db, context.workspace_id, footprint.entityId, footprint.fieldNames)
     : interactionFootprint
@@ -1280,7 +1376,9 @@ export async function executeLedgerCommand<TArgs>(
           logFootprint.entityId,
           logFootprint.kind,
         )
-        : await recordsTargetedState(db, context.workspace_id, handler as CommandHandler<unknown>, args));
+        : simpleTargeted
+          ? await simpleTargeted
+          : await recordsTargetedState(db, context.workspace_id, handler as CommandHandler<unknown>, args));
   // Only known handlers can opt out of lifecycle hydration. Unknown/custom
   // handlers (including the Undo closure) always receive the complete state.
   const registeredHandler = Object.values(DEFAULT_COMMAND_HANDLERS).includes(handler);
@@ -2035,16 +2133,23 @@ export async function executeLedgerCommand<TArgs>(
     const scheduledRefreshKeys = new Set<string>();
 
     // FTS follows committed status/content compared against the pre-handler
-    // flags — never post-handler objects. A new active row still syncs FTS
-    // (DELETE is a harmless no-op plus the required INSERT); an unchanged
-    // active row syncs nothing; any inactive row drops FTS only when a prior
-    // row could have had one.
+    // flags — never post-handler objects. entry_id is UNINDEXED in FTS5, so
+    // DELETE scans the whole table; only emit it when a prior active row
+    // actually exists to replace or remove.
     for (const mem of nextState.memoryEntries.values()) {
       const prior = beforeMemoryFlags.get(mem.id);
       if (mem.status === 'active') {
-        if (!prior || prior.status !== 'active' || prior.content !== mem.content) {
+        if (!prior) {
           statements.push(
-            db.prepare(`DELETE FROM memory_entries_fts WHERE entry_id = ?`).bind(mem.id),
+            db.prepare(`INSERT INTO memory_entries_fts (entry_id, content) VALUES (?, ?)`).bind(mem.id, mem.content),
+          );
+        } else if (prior.status !== 'active' || prior.content !== mem.content) {
+          if (prior.status === 'active') {
+            statements.push(
+              db.prepare(`DELETE FROM memory_entries_fts WHERE entry_id = ?`).bind(mem.id),
+            );
+          }
+          statements.push(
             db.prepare(`INSERT INTO memory_entries_fts (entry_id, content) VALUES (?, ?)`).bind(mem.id, mem.content),
           );
         }

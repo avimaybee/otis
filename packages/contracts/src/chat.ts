@@ -292,7 +292,24 @@ export interface MemorySourceReference { memory_id: string; label: string; prove
  */
 export interface RunBatchResponse {
   runs: RunDetailResponse[];
-}export interface MemorySourceResponse {
+}
+
+/**
+ * Single-roundtrip chat open payload: combines chat detail, newest transcript
+ * page, hydrated run details, public activity log, and pending clarifications
+ * behind one auth/membership check.
+ */
+export interface ChatSnapshotResponse {
+  detail: ChatDetailResponse;
+  messages: ChatMessage[];
+  next_before_sequence: number | null;
+  runs: RunDetailResponse[];
+  activities: PublicActivity[];
+  latest_cursor: number;
+  clarifications: ClarificationSummary[];
+}
+
+export interface MemorySourceResponse {
   memory: { id: string; content: string; provenance: 'stated' | 'inferred'; status: string; observed_at: string };
   source: { message_id?: string | null; chat_id: string | null; author_name: string | null; text: string | null; created_at: string; channel: string } | null;
 }

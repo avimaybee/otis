@@ -49,7 +49,14 @@ function message(id: string, sequence: number, runId: string | null = null) {
   } as never;
 }
 
+function legacyFallback() {
+  vi.spyOn(api, 'chatSnapshot').mockRejectedValue(
+    new ApiError(404, 'not_found', 'API endpoint not found.'),
+  );
+}
+
 function primary() {
+  legacyFallback();
   vi.spyOn(api, 'getChat').mockResolvedValue({ chat: { id: CHAT, title: 'Snap' } } as never);
   vi.spyOn(api, 'listMessages').mockResolvedValue({
     chat_id: CHAT,
@@ -57,6 +64,82 @@ function primary() {
     next_before_sequence: null,
   } as never);
 }
+
+describe('fetchChatSnapshot single-roundtrip /snapshot endpoint', () => {
+  it('calls onPrimary, merges runs/activities/clarifications, and skips legacy endpoints', async () => {
+    const getChat = vi.spyOn(api, 'getChat');
+    const listMessages = vi.spyOn(api, 'listMessages');
+    const activity = vi.spyOn(api, 'activity');
+    const clarifications = vi.spyOn(api, 'clarifications');
+    const runs = vi.spyOn(api, 'runs');
+    const runDetail = {
+      run: { id: 'run_1', status: 'succeeded' },
+      status: 'succeeded',
+      steps: [],
+      actions: [],
+      sources: [],
+      activities: [{ id: 'a_run', cursor: 2, workspace_id: WS, chat_id: CHAT, run_id: 'run_1', type: 'step_finished', payload: {}, schema_version: 1, created_at: '2026-10-02T10:00:01.000Z' }],
+      pending_clarification: null,
+    };
+    vi.spyOn(api, 'chatSnapshot').mockResolvedValue({
+      detail: { chat: { id: CHAT, title: 'Snap' } },
+      messages: [message('m1', 1, 'run_1'), message('m2', 2)],
+      next_before_sequence: null,
+      runs: [runDetail],
+      activities: [{ id: 'a_top', cursor: 1, workspace_id: WS, chat_id: CHAT, run_id: 'run_1', type: 'step_started', payload: {}, schema_version: 1, created_at: '2026-10-02T10:00:00.000Z' }],
+      latest_cursor: 2,
+      clarifications: [{ id: 'q_snap' }],
+    } as never);
+
+    const seen: ChatPrimary[] = [];
+    const full = await fetchChatSnapshot(WS, CHAT, undefined, (staged) => { seen.push(staged); });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.messages.map((m) => m.id)).toEqual(['m1', 'm2']);
+    expect(full.runs['run_1']).toBeDefined();
+    expect(full.activities.map((a) => a.id)).toEqual(['a_top', 'a_run']);
+    expect(full.questions.map((q) => q.id)).toEqual(['q_snap']);
+    expect(full.cursor).toBe(2);
+    expect(full.questionsFailed).toBe(false);
+    expect(getChat).not.toHaveBeenCalled();
+    expect(listMessages).not.toHaveBeenCalled();
+    expect(activity).not.toHaveBeenCalled();
+    expect(clarifications).not.toHaveBeenCalled();
+    expect(runs).not.toHaveBeenCalled();
+  });
+
+  it('propagates 401/403 from /snapshot without falling back', async () => {
+    const getChat = vi.spyOn(api, 'getChat');
+    const auth = new ApiError(401, 'unauthorized', 'Session expired.');
+    vi.spyOn(api, 'chatSnapshot').mockRejectedValue(auth);
+    await expect(fetchChatSnapshot(WS, CHAT)).rejects.toBe(auth);
+    expect(getChat).not.toHaveBeenCalled();
+
+    const forbidden = new ApiError(403, 'forbidden', 'No longer a member.');
+    vi.spyOn(api, 'chatSnapshot').mockRejectedValue(forbidden);
+    await expect(fetchChatSnapshot(WS, CHAT)).rejects.toBe(forbidden);
+    expect(getChat).not.toHaveBeenCalled();
+  });
+
+  it('propagates genuine deleted-chat 404 from /snapshot without falling back', async () => {
+    const getChat = vi.spyOn(api, 'getChat');
+    const notFound = new ApiError(404, 'not_found', 'Chat not found in this workspace.');
+    vi.spyOn(api, 'chatSnapshot').mockRejectedValue(notFound);
+    await expect(fetchChatSnapshot(WS, CHAT)).rejects.toBe(notFound);
+    expect(getChat).not.toHaveBeenCalled();
+  });
+
+  it('rejects with signal.reason on abort without calling onPrimary', async () => {
+    const controller = new AbortController();
+    vi.spyOn(api, 'chatSnapshot').mockImplementation(
+      () => new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(new Error('network abort')))),
+    );
+    const onPrimary = vi.fn();
+    const pending = fetchChatSnapshot(WS, CHAT, controller.signal, onPrimary);
+    controller.abort();
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(onPrimary).not.toHaveBeenCalled();
+  });
+});
 
 describe('fetchChatSnapshot cancellation', () => {
   it('threads the abort signal into every disposable snapshot read', async () => {
@@ -142,6 +225,7 @@ describe('fetchChatSnapshot authorization failures', () => {
 
 describe('fetchChatSnapshot concurrent reads', () => {
   it('starts secondary reads alongside the primary instead of waterfalling', async () => {
+    legacyFallback();
     let releasePrimary!: () => void;
     const gate = new Promise<void>((resolve) => { releasePrimary = resolve; });
     vi.spyOn(api, 'getChat').mockImplementation(() => gate.then(() => ({ chat: { id: CHAT, title: 'Snap' } } as never)));
@@ -156,14 +240,17 @@ describe('fetchChatSnapshot concurrent reads', () => {
 
     const pending = fetchChatSnapshot(WS, CHAT);
     // The primary is still gated, yet both secondary reads are already issued.
-    expect(activity).toHaveBeenCalledWith(WS, CHAT, 0, undefined);
-    expect(clarifications).toHaveBeenCalledWith(WS, CHAT, undefined);
+    await vi.waitFor(() => {
+      expect(activity).toHaveBeenCalledWith(WS, CHAT, 0, undefined);
+      expect(clarifications).toHaveBeenCalledWith(WS, CHAT, undefined);
+    });
     releasePrimary();
     const full = await pending;
     expect(full.messages.map((m) => m.id)).toEqual(['m1']);
   });
 
   it('still settles issued secondary reads when the primary fails', async () => {
+    legacyFallback();
     vi.spyOn(api, 'getChat').mockRejectedValue(new Error('nope'));
     vi.spyOn(api, 'listMessages').mockResolvedValue({
       chat_id: CHAT,
@@ -237,18 +324,22 @@ describe('fetchChatSnapshot staged primary', () => {
   });
 
   it('still rejects when the primary transcript itself fails, without calling onPrimary', async () => {
+    legacyFallback();
     vi.spyOn(api, 'getChat').mockRejectedValue(new Error('nope'));
     vi.spyOn(api, 'listMessages').mockResolvedValue({
       chat_id: CHAT,
       messages: [],
       next_before_sequence: null,
     } as never);
+    vi.spyOn(api, 'activity').mockResolvedValue({ activities: [], latest_cursor: 0 } as never);
+    vi.spyOn(api, 'clarifications').mockResolvedValue({ clarifications: [] });
     const onPrimary = vi.fn();
     await expect(fetchChatSnapshot(WS, CHAT, undefined, onPrimary)).rejects.toThrow('nope');
     expect(onPrimary).not.toHaveBeenCalled();
   });
 
   it('never calls onPrimary after abort', async () => {
+    legacyFallback();
     const controller = new AbortController();
     vi.spyOn(api, 'getChat').mockImplementation(
       () => new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(controller.signal.reason))),
@@ -271,6 +362,7 @@ describe('staged primary paint', () => {
   const STAGE_USER = 'usr_stage';
 
   function stageMocks(releaseSecondary: () => void, gate: Promise<void>) {
+    legacyFallback();
     const chat = {
       id: 'chat_A',
       workspace_id: STAGE_WS,

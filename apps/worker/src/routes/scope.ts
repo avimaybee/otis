@@ -6,10 +6,9 @@
 
 import type { User, WorkspaceMember } from '@otis/contracts';
 import {
-  checkMembership,
   extractSessionToken,
   validateCsrfAndOrigin,
-  verifySession,
+  verifySessionAndMembership,
 } from '@otis/identity';
 import { jsonError } from '../middleware/errors.js';
 
@@ -44,7 +43,7 @@ export async function requireWorkspaceScope(
   if (!token) {
     return jsonError(401, 'unauthorized', 'Authentication session required.', requestId);
   }
-  const verified = await verifySession(db, token);
+  const verified = await verifySessionAndMembership(db, token, workspaceId);
   if (!verified) {
     return jsonError(401, 'session_expired', 'Session is invalid or expired.', requestId);
   }
@@ -52,11 +51,10 @@ export async function requireWorkspaceScope(
   if (expectedUserId && expectedUserId !== verified.user.id) {
     return jsonError(403, 'session_mismatch', 'Authenticated session does not match expected user.', requestId);
   }
-  const membership = await checkMembership(db, workspaceId, verified.user.id);
-  if (!membership) {
+  if (!verified.membership) {
     return jsonError(404, 'workspace_not_found', 'Workspace not found or access denied.', requestId);
   }
-  return { user: verified.user, membership };
+  return { user: verified.user, membership: verified.membership };
 }
 
 export async function readJsonBody(request: Request): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {

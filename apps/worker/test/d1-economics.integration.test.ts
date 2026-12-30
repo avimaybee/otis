@@ -261,9 +261,9 @@ describe('D1 zero-mutation read paths', () => {
     );
     expect(activityRes.status).toBe(200);
     // Auth + membership + content/page reads, zero writes:
-    // me (session + workspaces) + workspace (session + membership + row) +
-    // activity JSON (scope 2 + chat 1 + cursor 1) = 2 + 3 + 4.
-    expect(counter.totals.statements).toBe(9);
+    // me (session + workspaces) + workspace (scope JOIN 1 + row 1) +
+    // activity JSON (scope JOIN 1 + chat 1 + cursor 1) = 2 + 2 + 3 = 7.
+    expect(counter.totals.statements).toBe(7);
     expect(counter.totals.writeStatements).toBe(0);
     expect(counter.totals.rowsWritten).toBe(0);
   });

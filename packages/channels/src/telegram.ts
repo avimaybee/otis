@@ -47,6 +47,22 @@ export interface TelegramForwardOriginObject {
   chat?: TelegramChatObject;
 }
 
+export interface TelegramPhotoSize {
+  file_id: string;
+  file_unique_id?: string;
+  width?: number;
+  height?: number;
+  file_size?: number;
+}
+
+export interface TelegramDocumentObject {
+  file_id: string;
+  file_unique_id?: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
 export interface TelegramMessageObject {
   message_id: number;
   from?: TelegramUserObject;
@@ -54,10 +70,10 @@ export interface TelegramMessageObject {
   date: number;
   text?: string;
   caption?: string;
-  photo?: unknown[];
+  photo?: TelegramPhotoSize[];
   location?: TelegramLocationObject;
   venue?: TelegramVenueObject;
-  document?: unknown;
+  document?: TelegramDocumentObject;
   video?: unknown;
   voice?: unknown;
   audio?: unknown;
@@ -87,6 +103,8 @@ export interface TelegramUpdate {
 export type TelegramMessageKind =
   | 'text'
   | 'voice'
+  | 'photo'
+  | 'document'
   | 'location'
   | 'start_command'
   | 'callback_query'
@@ -120,8 +138,40 @@ export interface NormalizedTelegramUpdate {
   callbackData?: string;
   location?: TelegramLocationObject;
   venue?: TelegramVenueObject;
+  photo?: TelegramPhotoSize;
+  document?: TelegramDocumentObject;
   unsupportedMediaTypes: string[];
   rawUpdate: unknown;
+}
+
+const SUPPORTED_TELEGRAM_DOC_EXT = /\.(pdf|txt|text|md|markdown|csv|tsv|vcf)$/i;
+
+function isSupportedTelegramDocument(doc: TelegramDocumentObject | undefined): doc is TelegramDocumentObject {
+  if (!doc || typeof doc.file_id !== 'string' || !doc.file_id.trim()) return false;
+  const name = typeof doc.file_name === 'string' ? doc.file_name.trim() : '';
+  const mime = typeof doc.mime_type === 'string' ? doc.mime_type.trim().toLowerCase() : '';
+  if (name && SUPPORTED_TELEGRAM_DOC_EXT.test(name)) return true;
+  if (mime === 'application/pdf' || mime.startsWith('text/')) return true;
+  return false;
+}
+
+function pickLargestPhoto(photos: unknown): TelegramPhotoSize | undefined {
+  if (!Array.isArray(photos) || photos.length === 0) return undefined;
+  let best: TelegramPhotoSize | undefined;
+  let bestScore = -1;
+  for (const item of photos) {
+    if (!item || typeof item !== 'object') continue;
+    const candidate = item as TelegramPhotoSize;
+    if (typeof candidate.file_id !== 'string' || !candidate.file_id.trim()) continue;
+    const area = (typeof candidate.width === 'number' ? candidate.width : 0) * (typeof candidate.height === 'number' ? candidate.height : 0);
+    const size = typeof candidate.file_size === 'number' ? candidate.file_size : 0;
+    const score = area > 0 ? area : size > 0 ? size : bestScore + 1;
+    if (score >= bestScore) {
+      bestScore = score;
+      best = candidate;
+    }
+  }
+  return best;
 }
 
 /**
@@ -258,11 +308,14 @@ export function normalizeTelegramUpdate(
     location && typeof location.latitude === 'number' && typeof location.longitude === 'number',
   );
 
+  const largestPhoto = pickLargestPhoto(msg.photo);
+  const supportedDoc = isSupportedTelegramDocument(msg.document) ? msg.document : undefined;
+
   // Check for unsupported media
   const unsupportedMediaTypes: string[] = [];
-  if (Array.isArray(msg.photo) && msg.photo.length > 0) unsupportedMediaTypes.push('photo');
+  if (Array.isArray(msg.photo) && msg.photo.length > 0 && !largestPhoto) unsupportedMediaTypes.push('photo');
   if (msg.location && !hasValidLocation) unsupportedMediaTypes.push('location');
-  if (msg.document) unsupportedMediaTypes.push('document');
+  if (msg.document && !supportedDoc) unsupportedMediaTypes.push('document');
   if (msg.video) unsupportedMediaTypes.push('video');
   if (msg.contact) unsupportedMediaTypes.push('contact');
   if (msg.sticker) unsupportedMediaTypes.push('sticker');
@@ -331,6 +384,36 @@ export function normalizeTelegramUpdate(
       text: locText,
       location,
       venue,
+      unsupportedMediaTypes,
+      rawUpdate: update,
+    };
+  }
+
+  if (largestPhoto) {
+    return {
+      updateId: u.update_id,
+      externalId,
+      botInstallationId,
+      ...baseIds,
+      isPrivateChat: isPrivate,
+      kind: 'photo',
+      text: trimmedText.length > 0 ? trimmedText : undefined,
+      photo: largestPhoto,
+      unsupportedMediaTypes,
+      rawUpdate: update,
+    };
+  }
+
+  if (supportedDoc) {
+    return {
+      updateId: u.update_id,
+      externalId,
+      botInstallationId,
+      ...baseIds,
+      isPrivateChat: isPrivate,
+      kind: 'document',
+      text: trimmedText.length > 0 ? trimmedText : undefined,
+      document: supportedDoc,
       unsupportedMediaTypes,
       rawUpdate: update,
     };

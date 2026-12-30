@@ -624,13 +624,14 @@ describe('R16 Slice B authoritative saves', () => {
     );
     expect(res.status).toBe('applied');
     // Targeted hydration (entity family batch, touched-lifecycle batch,
-    // records-scope batch) plus one atomic commit batch: cost follows the
-    // touched entity, never the workspace. 26 prepares: guard/receipt reads,
-    // 7-statement family hydration, touched lifecycle reads, records scope
-    // reads including the targeted column definitions behind the
-    // calculated-column write guard, and the commit sequence (guard, event,
-    // receipt, quota, workspace, entity row, retrieval_sources dirty upsert).
-    expect(batches).toBe(4);
+    // records-scope batch), one pre-read batch, plus one atomic commit batch:
+    // cost follows the touched entity, never the workspace. 26 prepares:
+    // guard/receipt reads, 7-statement family hydration, touched lifecycle
+    // reads, records scope reads including the targeted column definitions
+    // behind the calculated-column write guard, and the commit sequence
+    // (guard, event, receipt, quota, workspace, entity row,
+    // retrieval_sources dirty upsert).
+    expect(batches).toBe(5);
     expect(prepares).toBe(26);
   });
 
