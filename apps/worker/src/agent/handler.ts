@@ -411,7 +411,7 @@ export class AgentHandler implements TurnHandler {
         const pinnedEntry = registry.entries.find(
           (e: ModelEntry) => e.commandKey === modelSnapshot.commandKey,
         );
-        if (!pinnedEntry) {
+        if (!pinnedEntry || !pinnedEntry.approved || pinnedEntry.lifecycle !== 'active') {
           return {
             kind: 'failed',
             errorCode: 'model_unavailable',
@@ -1634,7 +1634,7 @@ export class AgentHandler implements TurnHandler {
             });
             return {
               kind: 'failed',
-              errorCode: 'provider_stream_error',
+              errorCode: providerCode === 'unknown_model' ? 'model_unavailable' : 'provider_stream_error',
               errorMessage: appliedCount > 0
                 ? `Partial success: ${appliedCount} actions committed before stream error: ${streamErr instanceof Error ? streamErr.message : String(streamErr)}`
                 : streamErr instanceof Error ? streamErr.message : String(streamErr),

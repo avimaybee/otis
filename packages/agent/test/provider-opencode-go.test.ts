@@ -191,7 +191,7 @@ describe('OpenCode Go chat completions adapter', () => {
         message: 'DUMMY_SECRET_MARKER bearer eyJhbGciOi https://opencode.ai/leak prompt: "private user prompt"',
       },
     };
-    for (const status of [401, 403, 404, 429, 500]) {
+    for (const status of [401, 403, 404, 410, 429, 500]) {
       const fetchFn = mockFetch(() => errorResponse(status, dummyUpstream));
       const events: ProviderEvent[] = [];
       for await (const event of chatAdapter(fetchFn).streamTurn(baseInput(goChatModel()))) events.push(event);
@@ -200,6 +200,9 @@ describe('OpenCode Go chat completions adapter', () => {
       expect(json).not.toContain('DUMMY_SECRET_MARKER');
       expect(json).not.toContain('https://opencode.ai/leak');
       expect(json).not.toContain('private user prompt');
+      if (status === 410) {
+        expect(events[0]).toMatchObject({ type: 'error', error: { code: 'unknown_model', retryable: false, status: 410 } });
+      }
     }
   });
 

@@ -65,10 +65,10 @@ function httpError(provider: string, status: number, headers: Headers): Provider
       status,
     };
   }
-  if (status === 404) {
+  if (status === 404 || status === 410) {
     return {
       code: 'unknown_model',
-      message: `Requested ${provider} model was not found.`,
+      message: status === 410 ? `Requested ${provider} model or endpoint is no longer offered.` : `Requested ${provider} model was not found.`,
       retryable: false,
       retryAfterMs: null,
       status,

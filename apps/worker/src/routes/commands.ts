@@ -217,6 +217,8 @@ export function resolveModelAlias(input: string): string {
 
   // 4. Clean alphanumeric match (e.g. "gemini35", "mimo25", "muse12", "deepseek41")
   const cleaned = query.replace(/[^a-z0-9]/g, '');
+  // The provider's 1214 revision keeps the same model ID and saved key.
+  if (cleaned === 'deepseek1214') return 'deepseek-v4.1-flash';
   for (const entry of PRODUCTION_REGISTRY.entries) {
     const cleanCmd = entry.commandKey.replace(/[^a-z0-9]/g, '');
     const cleanModel = entry.modelId.replace(/[^a-z0-9]/g, '');
@@ -677,11 +679,16 @@ async function renderModelList(context: CommandExecutionContext, chat: Chat | nu
     if (usable) {
       available.push(`${entry.commandKey}${marker}  ·  ${entry.displayName}`);
     } else {
-      lines.push(`${entry.commandKey}  ·  ${entry.displayName} (not configured here)`);
+      const reason = entry.lifecycle === 'retired' || !entry.approved ? 'retired' : 'not configured here';
+      lines.push(`${entry.commandKey}  ·  ${entry.displayName} (${reason})`);
     }
   }
 
-  const header = chat?.model_override
+  const selectedKey = chat?.model_override ?? defaultKey;
+  const selected = PRODUCTION_REGISTRY.entries.find((entry) => entry.commandKey === selectedKey);
+  const header = selected?.lifecycle === 'retired'
+    ? `The selected model (${selected.commandKey}) has been retired. Choose an available model below.`
+    : chat?.model_override
     ? `This chat uses ${chat.model_override}.`
     : defaultKey
       ? `New chats in this workspace use ${defaultKey}.`

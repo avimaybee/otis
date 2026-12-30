@@ -568,7 +568,19 @@ async function telegramDeliveryStatements(
 }
 
 /** Concise user-facing failure copy; never stack traces or provider detail. */
-function telegramFailureCopy(runStatus: 'failed' | 'partial', committed = 0, unfinished: string[] = []): string {
+function telegramFailureCopy(runStatus: 'failed' | 'partial', errorCode: string, committed = 0, unfinished: string[] = []): string {
+  // Retrying the original run is pinned to the same model; a plain reply
+  // starts a new run. Neither automatically fixes an unavailable model.
+  // Give the member a model-independent recovery command and never imply
+  // a partial mutation is safe to replay as a new message.
+  if (errorCode === 'model_unavailable') {
+    if (committed > 0 || runStatus === 'partial') {
+      const saved = committed > 0 ? `I saved ${committed} change${committed === 1 ? '' : 's'}.` : 'Your message is saved.';
+      return `${saved} The selected model became unavailable. Check what changed in Otis before continuing. Use /model to choose another model for new messages.`;
+    }
+    return 'Your message is saved, but the selected model is unavailable for this request. Use /model to choose an available model, then send your request again.';
+  }
+
   if (committed > 0) {
     const names = unfinished.map((step) => step.replace(/_/g, ' ')).join(', ');
     const tail = names ? ` Couldn't finish: ${names}.` : '';
@@ -884,7 +896,7 @@ export async function failRunTerminal(
       run,
       kind: 'failure',
       key: run.id,
-      text: telegramFailureCopy(params.runStatus, outcome.committed, outcome.unfinished),
+      text: telegramFailureCopy(params.runStatus, params.errorCode, outcome.committed, outcome.unfinished),
     })),
   );
   try {

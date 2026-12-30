@@ -1899,7 +1899,8 @@ describe('/model default honesty and resolver-parity availability', () => {
     const byKey = new Map(models.models.map((model) => [model.command_key, model]));
     expect(byKey.get('mimo-25')?.available).toBe(true);
     expect(byKey.get('gemini-3.1-flash-lite')?.available).toBe(true);
-    expect(byKey.get('muse-12')?.available).toBe(true);
+    expect(byKey.get('muse-12')?.available).toBe(false);
+    expect(byKey.get('muse-13')?.available).toBe(false);
     expect(byKey.get('gemini-3.5-flash-lite')?.available).toBe(true);
     expect(byKey.get('gemini-preview-unverified')?.available).toBe(false);
 

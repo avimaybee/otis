@@ -124,8 +124,8 @@ describe('Turn context batching (workerd)', () => {
       currentEffortLabel: 'Max',
     });
     expect(context.systemPrompt).toContain('Available Models');
-    expect(context.systemPrompt).toContain('DeepSeek V4.1 Flash [current, current effort: Max] (effort: Low/High/Max; images: untested; voice notes: no)');
-    expect(context.systemPrompt).toContain('Muse Spark 1.3 Contributor (effort: Minimal/Low/Medium/High/Extra high; images: untested; voice notes: no)');
+    expect(context.systemPrompt).toContain('DeepSeek V4.1 Flash 1214 [current, current effort: Max] (effort: Low/High/Max; images: untested; voice notes: no)');
+    expect(context.systemPrompt).not.toContain('Muse Spark 1.3 Contributor');
     expect(context.systemPrompt).toContain('Gemini 3.5 Flash-Lite (effort: Minimal/Low/Medium/High; images: untested; voice notes: yes)');
     expect(context.systemPrompt).not.toContain('Gemini Preview');
   });
@@ -155,7 +155,7 @@ describe('Turn context batching (workerd)', () => {
         chatId: chat,
         sourceText: 'Which models can I use?',
         ...(platform ? { platformKeyPresent: platform } : {}),
-        currentModelKey: 'muse-13',
+        currentModelKey: 'deepseek-v4.1-flash',
       });
       return context.systemPrompt;
     };
@@ -164,7 +164,8 @@ describe('Turn context batching (workerd)', () => {
     expect(await promptFor()).not.toContain('Muse Spark 1.3 Contributor');
     await setCredential('opencode_go', 'available');
     const withGo = await promptFor();
-    expect(withGo).toContain('Muse Spark 1.3 Contributor [current] (effort: Minimal/Low/Medium/High/Extra high; images: untested; voice notes: no)');
+    expect(withGo).toContain('DeepSeek V4.1 Flash 1214 [current] (effort: Low/High/Max; images: untested; voice notes: no)');
+    expect(withGo).not.toContain('Muse Spark 1.3 Contributor');
     await setCredential('opencode_go', 'invalid_credential');
     expect(await promptFor()).not.toContain('Muse Spark 1.3 Contributor');
     // A non-available row shadows platform keys, exactly like model selection.
@@ -290,7 +291,7 @@ describe('Turn context batching (workerd)', () => {
       platformKeyPresent: { groq: true, opencode_go: true },
     });
     // In Otis, all models can receive and answer voice notes via Groq STT
-    expect(context.systemPrompt).toContain('Muse Spark 1.3 Contributor');
-    expect(context.systemPrompt).toMatch(/Muse Spark 1\.3 Contributor.*voice notes: yes/);
+    expect(context.systemPrompt).not.toContain('Muse Spark 1.3 Contributor');
+    expect(context.systemPrompt).toMatch(/MiMo V2\.6 Pro.*voice notes: yes/);
   });
 });

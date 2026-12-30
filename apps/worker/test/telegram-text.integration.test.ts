@@ -17,7 +17,7 @@ import { SELF, env } from 'cloudflare:test';
 import { applyMigrations } from './migrations.js';
 import { AUTH_BOUNDS, type TelegramConnectionResponse, type TelegramLinkResponse } from '@otis/contracts';
 import { sha256 } from '@otis/identity';
-import { FakeProviderAdapter } from '@otis/agent';
+import { FakeProviderAdapter, PRODUCTION_REGISTRY } from '@otis/agent';
 import { executeLedgerCommand, handleCreateTask } from '@otis/ledger';
 import { AgentHandler } from '../src/agent/handler.js';
 import { dispatchOutboxItem, type TurnHandler } from '../src/actor/dispatch.js';
@@ -91,7 +91,7 @@ function fetchReplies(replies: Array<{ status?: number; json?: unknown; throwErr
   return { fn, calls, count: () => index };
 }
 
-function postWebhook(body: unknown): Promise<Response> {
+function postWebhook(body: unknown, goTestKey?: string): Promise<Response> {
   // Direct handler invocation with wake-up bindings removed: the suite's
   // synthetic journey must not spawn asynchronous actor dispatches whose
   // timing would make due-selection assertions nondeterministic. The route
@@ -105,7 +105,7 @@ function postWebhook(body: unknown): Promise<Response> {
     },
     body: JSON.stringify(body),
   });
-  const quietEnv = { ...env, DISPATCH_QUEUE: undefined, WORKSPACE_ACTOR: undefined } as typeof env;
+  const quietEnv = { ...env, ...(goTestKey ? { OPENCODE_API_KEY: goTestKey } : {}), DISPATCH_QUEUE: undefined, WORKSPACE_ACTOR: undefined } as typeof env;
   return handleTelegramWebhook(request, quietEnv, 'req-tg-009a');
 }
 
@@ -1072,6 +1072,107 @@ describe('009A Telegram text loop (workerd + D1)', () => {
 
     // Settle the command deliveries so later tests start from a clean queue.
     await deliverAll();
+  });
+
+  it('recovers from a removed Go model through deterministic model selection without silently switching or losing the saved run', async () => {
+    const now = nowIso();
+    const goTestKey = 'synthetic-platform-go-key';
+    const before = await env.DB.prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`).bind(WS).first<{ default_model: string | null }>();
+    const binding = await env.DB.prepare(`SELECT active_chat_id FROM telegram_users WHERE telegram_user_id = '777002'`).first<{ active_chat_id: string | null }>();
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE workspace_settings SET default_model = 'muse-13' WHERE workspace_id = ?`).bind(WS),
+      env.DB.prepare(`UPDATE telegram_users SET active_chat_id = NULL WHERE telegram_user_id = '777002'`),
+    ]);
+    try {
+      const failedUpdate = textUpdate(7511, 777002, 'Reply with a short greeting.');
+      const accepted = await postWebhook(failedUpdate, goTestKey);
+      const { run_id: runId, message_in_id: sourceId } = (await accepted.json()) as { run_id: string; message_in_id: string };
+      const calledModels: string[] = [];
+      const handler = new AgentHandler({
+        // Simulate a provider removing an entry before we update the catalog.
+        registry: { ...PRODUCTION_REGISTRY, entries: PRODUCTION_REGISTRY.entries.map((e) => e.commandKey === 'muse-13' ? { ...e, lifecycle: 'active' } : e) },
+        platformKeys: { opencode_go: goTestKey },
+        limits: { maxDailyActions: 50, maxRoundsPerRun: 10 },
+        fetchFn: async (_url, init) => {
+          const body = JSON.parse(String(init.body)) as { model: string };
+          calledModels.push(body.model);
+          if (body.model === 'muse-spark-1.3-contributor') {
+            return new Response('{"error":{"message":"synthetic-provider-private-detail"}}', { status: 410 });
+          }
+          expect(body.model).toBe('deepseek-v4.1-flash');
+          return new Response([
+            'data: {"choices":[{"delta":{"content":"Hello there!"},"finish_reason":null}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ].join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+        },
+      });
+
+      const failed = await dispatchOutboxItem(env.DB, await outboxIdForRun(runId), WS, { handler });
+      expect(failed.status).toBe('failed');
+      expect(failed.detail).toBe('model_unavailable');
+      expect(calledModels).toEqual(['muse-spark-1.3-contributor']);
+      const stored = await env.DB.prepare(`SELECT status, model_key FROM agent_runs WHERE id = ?`).bind(runId).first();
+      expect(stored).toEqual({ status: 'failed', model_key: 'muse-13' });
+      const failure = await deliveryRow(runId, 'failure');
+      expect(failure).toBeTruthy();
+      const failureText = (JSON.parse(failure!.payload_json) as { text: string }).text;
+      expect(failureText).toContain('Use /model to choose an available model');
+      expect(failureText).not.toContain('synthetic-provider-private-detail');
+      await deliverAll();
+      expect(sent.at(-1)?.body['text']).toBe(failureText);
+      const replay = await postWebhook(failedUpdate, goTestKey);
+      expect((await replay.json()) as { message_in_id: string }).toMatchObject({ message_in_id: sourceId });
+      expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM agent_runs WHERE source_message_id = ?`).bind(sourceId).first()).toEqual({ n: 1 });
+      expect(calledModels).toHaveLength(1);
+
+      // After updating our operator catalog, the same unavailable selection
+      // is rejected before spending any provider tokens.
+      const retired = await postWebhook(textUpdate(7515, 777002, 'Another short greeting.'), goTestKey);
+      const retiredRun = (await retired.json() as { run_id: string }).run_id;
+      const retiredHandler = new AgentHandler({
+        platformKeys: { opencode_go: goTestKey },
+        limits: { maxDailyActions: 50, maxRoundsPerRun: 10 },
+        fetchFn: async () => { throw new Error('Retired model must not be called.'); },
+      });
+      const retiredResult = await dispatchOutboxItem(env.DB, await outboxIdForRun(retiredRun), WS, { handler: retiredHandler });
+      expect(retiredResult).toMatchObject({ status: 'failed', detail: 'model_unavailable' });
+      expect(await env.DB.prepare(`SELECT error_message FROM agent_runs WHERE id = ?`).bind(retiredRun).first()).toEqual({ error_message: 'No available model configured: retired_model' });
+      await deliverAll();
+
+      // Command route works using only the server-side key, no BYOK or LLM.
+      const list = await postWebhook(textUpdate(7512, 777002, '/model'), goTestKey);
+      expect(((await list.json()) as { status: string }).status).toBe('accepted');
+      await deliverAll();
+      expect(sent.at(-1)?.body['text']).toContain('Available:');
+      expect(sent.at(-1)?.body['text']).toContain('deepseek-v4.1-flash');
+      expect(sent.at(-1)?.body['text']).not.toContain('not configured here');
+      expect(sent.at(-1)?.body['text']).not.toContain('Muse Spark 1.3 Contributor');
+      expect(calledModels).toHaveLength(1);
+
+      const select = await postWebhook(textUpdate(7513, 777002, '/model DeepSeek 1214'), goTestKey);
+      expect(((await select.json()) as { status: string }).status).toBe('accepted');
+      await deliverAll();
+      expect(sent.at(-1)?.body['text']).toContain('This chat now uses DeepSeek V4.1 Flash 1214');
+      const chat = await env.DB.prepare(`SELECT model_override, thinking_override_json FROM chats WHERE id = (SELECT chat_id FROM agent_runs WHERE id = ?)`).bind(runId).first();
+      expect(chat).toEqual({ model_override: 'deepseek-v4.1-flash', thinking_override_json: null });
+
+      const next = await postWebhook(textUpdate(7514, 777002, 'Reply with a short greeting.'), goTestKey);
+      const nextRun = (await next.json() as { run_id: string }).run_id;
+      expect(nextRun).not.toBe(runId);
+      const completed = await dispatchOutboxItem(env.DB, await outboxIdForRun(nextRun), WS, { handler });
+      expect(completed.status).toBe('completed');
+      expect(calledModels).toEqual(['muse-spark-1.3-contributor', 'deepseek-v4.1-flash']);
+      await deliverAll();
+      expect(sent.at(-1)?.body['text']).toBe('Hello there!');
+      expect(await env.DB.prepare(`SELECT status, model_key FROM agent_runs WHERE id = ?`).bind(runId).first()).toEqual(stored);
+      expect((await env.DB.prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`).bind(WS).first())?.default_model).toBe('muse-13');
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE workspace_settings SET default_model = ?, updated_at = ? WHERE workspace_id = ?`).bind(before?.default_model ?? null, now, WS),
+        env.DB.prepare(`UPDATE telegram_users SET active_chat_id = ? WHERE telegram_user_id = '777002'`).bind(binding?.active_chat_id ?? null),
+      ]);
+    }
   });
 
   it('separates delivery outcomes honestly: 500/malformed/timeout unknown, 400 known, 429 bounded retry', async () => {
