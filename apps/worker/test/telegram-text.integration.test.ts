@@ -664,6 +664,59 @@ describe('009A Telegram text loop (workerd + D1)', () => {
     expect(sent[sent.length - 1]!.body['text']).toBe('Bistro Paprika prefers Tuesday deliveries.');
   });
 
+  it('delivers a bare Telegram greeting without any provider call or replay of failed work', async () => {
+    const earlier = await postWebhook(textUpdate(7981, 777002, 'Historical request that failed.'));
+    const old = (await earlier.json()) as {run_id:string};
+    const failed = new AgentHandler({ providerAdapter: new FakeProviderAdapter({scripts:[{kind:'fail',code:'blocked'}]}), limits:{maxDailyActions:50,maxRoundsPerRun:10} });
+    await dispatchOutboxItem(env.DB, await outboxIdForRun(old.run_id), WS, {handler:failed});
+    await deliverAll();
+    const result = await postWebhook(textUpdate(7982, 777002, 'yo'));
+    const accepted = (await result.json()) as {run_id:string};
+    const adapter = new FakeProviderAdapter({ scripts: [{ kind:'text', text:'Should never call provider.' }] });
+    const handler = new AgentHandler({providerAdapter:adapter,limits:{maxDailyActions:50,maxRoundsPerRun:10}});
+    expect((await dispatchOutboxItem(env.DB, await outboxIdForRun(accepted.run_id), WS, {handler})).status).toBe('completed');
+    expect(adapter.calls).toHaveLength(0);
+    const row = await deliveryRow(accepted.run_id,'final');
+    expect(JSON.parse(row!.payload_json).text).toBe("Yo! What's up?");
+    const oldState = await env.DB.prepare('SELECT status FROM agent_runs WHERE id = ?').bind(old.run_id).first<{status:string}>();
+    expect(oldState?.status).toBe('failed');
+    await deliverAll();
+    expect((await deliveryRow(accepted.run_id,'final'))?.status).toBe('delivered');
+  });
+
+  it('keeps later commands out of the current provider input and safely retries explicitly rejected Markdown entities', async () => {
+    const input = await postWebhook(textUpdate(7983,777002,'Answer this current task only.'));
+    const accepted = (await input.json()) as {run_id:string};
+    await postWebhook(textUpdate(7984,777002,'/new'));
+    await deliverAll();
+    const adapter=new FakeProviderAdapter({scripts:[{kind:'text',text:'**Done** with `code`. [Link](https://example.com)'}]});
+    const handler=new AgentHandler({providerAdapter:adapter,limits:{maxDailyActions:50,maxRoundsPerRun:10}});
+    expect((await dispatchOutboxItem(env.DB,await outboxIdForRun(accepted.run_id),WS,{handler})).status).toBe('completed');
+    const userHistory=adapter.inputs[0]!.messages.filter(m=>m.role==='user').map(m=>m.text).join('\n');
+    expect(userHistory).toContain('Earlier failed request; history only');
+    expect(userHistory).not.toContain('/new');
+    expect(userHistory).toContain('Answer this current task only.');
+    const payload=JSON.parse((await deliveryRow(accepted.run_id,'final'))!.payload_json);
+    expect(payload.text).toBe('Done with code. Link');
+    expect(payload.fallback_text).toBe('Done with code. Link\nhttps://example.com');
+    expect(payload.entities).toEqual([{type:'bold',offset:0,length:4},{type:'code',offset:10,length:4},{type:'text_link',offset:16,length:4,url:'https://example.com'}]);
+    const api=fetchReplies([
+      {status:400,json:{ok:false,error_code:400,description:"Bad Request: can't parse entities"}},
+      {status:200,json:{ok:true,result:{message_id:11111,chat:{id:777002}}}},
+    ]);
+    await deliverAll({fetchFn:api.fn});
+    expect(api.count()).toBe(1);
+    expect(api.calls[0]!.body.entities).toEqual(payload.entities);
+    expect((await deliveryRow(accepted.run_id,'final'))?.status).toBe('pending');
+    await deliverAll({fetchFn:api.fn});
+    expect(api.count()).toBe(2);
+    expect(api.calls[1]!.body.text).toBe(payload.fallback_text);
+    expect(api.calls[1]!.body.entities).toBeUndefined();
+    expect((await deliveryRow(accepted.run_id,'final'))?.status).toBe('delivered');
+    await deliverAll({fetchFn:api.fn});
+    expect(api.count()).toBe(2);
+  });
+
   it('parks a question, delivers it, resumes the exact pending task from a native reply once', async () => {
     const askHandler: TurnHandler = {
       name: 'telegram-ask',
@@ -1764,8 +1817,8 @@ describe('009A Telegram text loop (workerd + D1)', () => {
 
   it('streams private-chat drafts and typing from a live telegram turn', async () => {
     // Full turn through the real handler: typing pings immediately, preview
-    // frames fold into one stable coalesced draft, and the draft clears when
-    // the turn ends. Durable final delivery still flows through the outbox.
+    // frames fold into one stable coalesced draft; teardown doesn't send a
+    // new empty Thinking placeholder. Durable final delivery still flows through the outbox.
     const res = await postWebhook(textUpdate(7851, 777002, 'Draft my reply live'));
     const accepted = (await res.json()) as { status: string; run_id: string };
     expect(accepted.status).toBe('accepted');
@@ -1791,14 +1844,14 @@ describe('009A Telegram text loop (workerd + D1)', () => {
     const typing = calls.filter((call) => call.url.includes('/sendChatAction'));
     expect(typing.length).toBeGreaterThanOrEqual(1);
     const drafts = calls.filter((call) => call.url.includes('/sendMessageDraft'));
-    expect(drafts.length).toBeGreaterThanOrEqual(2);
+    expect(drafts.length).toBeGreaterThanOrEqual(1);
     const draftIds = new Set(drafts.map((call) => call.body['draft_id']));
     expect(draftIds.size).toBe(1);
     expect(typeof [...draftIds][0]).toBe('number');
     expect(drafts.every((call) => String(call.body['chat_id']) === '777002')).toBe(true);
     expect(String(drafts[0]!.body['text'])).toContain('Draft');
-    // Terminal clear so no stale preview outlives the turn.
-    expect(drafts[drafts.length - 1]!.body['text']).toBe('');
+    // Empty draft text would create a fresh Thinking placeholder.
+    expect(drafts.every(c => String(c.body['text']).length > 0)).toBe(true);
 
     // The durable reply still commits through the existing final path.
     const answer = await env.DB.prepare(`SELECT content_text FROM chat_messages WHERE run_id = ? AND author_kind = 'system'`).bind(accepted.run_id).first<{ content_text: string }>();

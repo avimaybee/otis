@@ -15,6 +15,7 @@ import { workerDebug, workerFailure } from '../observability.js';
 import { executeAgentTool } from './repository.js';
 import {
   createTelegramDraftPreview,
+  parseTelegramRawPayload,
   resolveTelegramTarget,
   sendTelegramChatAction,
   type TelegramDraftPreview,
@@ -688,6 +689,43 @@ export class AgentHandler implements TurnHandler {
       return true;
     };
     await consumeSteering();
+
+    // A standalone English greeting in a direct Telegram text is not a
+    // business instruction or a retry of old failed work. Handle this exact
+    // small intent with the same fenced checkpoint and normal durable final
+    // delivery, without paying for a model/tool loop. Explicit replies,
+    // forwards, media, clarification and mixed instructions stay agentic.
+    const hello = /^(?:yo|hey|hi|hello|sup|wsup|wassup)(?:\s+otis)?[!.]*$/i.test(ctx.sourceText.trim());
+    if (
+      hello && ctx.channel === 'telegram' && ctx.sourceTrust === 'member' &&
+      ctx.sourceMessageId && !ctx.sourceJobId && !ctx.answerText && !ctx.answerMessageId &&
+      !ctx.recordsContext && progress.phase === 'init' && !progress.steeringInputs?.length
+    ) {
+      const raw = await ctx.db.prepare(
+        `SELECT raw_payload FROM messages_in WHERE id = ? AND workspace_id = ? AND user_id = ? AND channel = 'telegram'`
+      ).bind(ctx.sourceMessageId, ctx.workspaceId, actorUserId).first<{ raw_payload: string | null }>();
+      const message = parseTelegramRawPayload(raw?.raw_payload).update?.message as Record<string, unknown> | undefined;
+      if (
+        typeof message?.text === 'string' && message.text.trim() === ctx.sourceText.trim() &&
+        !message.reply_to_message && !message.external_reply && !message.quote &&
+        !message.forward_origin && !message.forward_from && !message.forward_sender_name &&
+        !message.photo && !message.document && !message.voice && !message.video && !message.audio
+      ) {
+        const reply = /^(?:yo|sup|wsup|wassup)/i.test(ctx.sourceText.trim()) ? "Yo! What's up?" : "Hey! What's up?";
+        progress.phase = 'completed';
+        progress.finalAnswer = reply;
+        progress.finalUsage = null;
+        if (progress.timing) progress.timing.completedAtMs = this.now().getTime();
+        if (await this.saveProgress(ctx, progress)) return { kind: 'completed', replyText: reply };
+        // A concurrent steering message wins over the greeting. Never send
+        // the stale quick response after the member supplied a real task.
+        progress.phase = 'init';
+        progress.finalAnswer = undefined;
+        progress.finalUsage = undefined;
+        if (progress.timing) progress.timing.completedAtMs = undefined;
+        if (!(await consumeSteering())) return { kind: 'failed', errorCode: 'lease_lost', errorMessage: 'Lease lost before finishing.' };
+      }
+    }
 
     // 5. Bounded Slice Loop (Section 7.3)
     const maxRounds = this.options?.maxRoundsPerSlice ?? 2;
@@ -2109,7 +2147,7 @@ export class AgentHandler implements TurnHandler {
     };
     } finally {
       if (typingInterval) clearInterval(typingInterval);
-      // Draft clear is cosmetic best-effort: never block turn teardown on it.
+      // Stop publishing cosmetic drafts; no waiting or empty placeholder.
       // stop() itself never rejects; floating it is safe.
       void telegramDraft?.stop();
     }

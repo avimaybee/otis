@@ -52,6 +52,14 @@ describe('Telegram draft preview', () => {
     expect(String(calls[0]!.body['text'])).toHaveLength(TELEGRAM_DRAFT_TEXT_LIMIT);
   });
 
+  it('renders completed Markdown draft spans and never sends an empty draft', async () => {
+    const { calls, fetchFn } = recordingFetch();
+    expect(await sendTelegramMessageDraft('token', '1', 1, '**bold**', fetchFn)).toBe(true);
+    expect(calls[0]!.body).toMatchObject({text:'bold', entities:[{type:'bold',offset:0,length:4}]});
+    expect(await sendTelegramMessageDraft('token', '1', 1, '', fetchFn)).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+
   it('reports failure without throwing on transport errors and rejections', async () => {
     const throwing = async (): Promise<Response> => { throw new Error('net down'); };
     expect(await sendTelegramMessageDraft('token', '1', 1, 'hi', throwing as typeof fetch)).toBe(false);
@@ -81,7 +89,7 @@ describe('Telegram draft preview', () => {
     await preview.stop();
   });
 
-  it('joins multi-round text and clears best-effort on stop without throwing', async () => {
+  it('joins multi-round text and stops without posting an empty Thinking placeholder', async () => {
     const { calls, fetchFn } = recordingFetch();
     const time = clock();
     const preview = createTelegramDraftPreview({
@@ -100,7 +108,8 @@ describe('Telegram draft preview', () => {
     expect(calls).toHaveLength(2);
     expect(calls[1]!.body['text']).toBe('first roundsecond round');
     await preview.stop();
-    expect(calls[calls.length - 1]!.body['text']).toBe('');
+    expect(calls).toHaveLength(2);
+    expect(calls.every(c => String(c.body['text']).length > 0)).toBe(true);
     preview.update(0, 'late');
     expect(calls.filter((call) => call.body['text'] === 'late')).toHaveLength(0);
     const failing = createTelegramDraftPreview({

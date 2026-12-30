@@ -152,11 +152,16 @@ export async function getTurnContext(
        FROM member_settings WHERE workspace_id = ? AND user_id = ?`,
     ).bind(workspaceId, actorUserId),
     db.prepare(
-      `SELECT id, author_kind, author_user_id, content_text, sequence, created_at, run_id, inbound_message_id
-       FROM chat_messages
-       WHERE workspace_id = ? AND chat_id = ?
-       ORDER BY sequence DESC LIMIT ?`,
-    ).bind(workspaceId, chatId ?? '', limitTurns),
+      `SELECT cm.id, cm.author_kind, cm.author_user_id, cm.content_text, cm.sequence, cm.created_at,
+              cm.run_id, cm.inbound_message_id, r.status AS origin_run_status, r.executor_kind AS origin_executor_kind
+       FROM chat_messages cm
+       LEFT JOIN agent_runs r ON r.id = cm.run_id AND r.workspace_id = cm.workspace_id AND r.chat_id = cm.chat_id
+       WHERE cm.workspace_id = ? AND cm.chat_id = ?
+         AND cm.sequence < COALESCE((SELECT MIN(anchor.sequence) FROM chat_messages anchor
+           WHERE anchor.workspace_id = ? AND anchor.chat_id = ?
+             AND anchor.run_id = ? AND anchor.author_kind = 'member'), 9223372036854775807)
+       ORDER BY cm.sequence DESC LIMIT ?`,
+    ).bind(workspaceId, chatId ?? '', workspaceId, chatId ?? '', params.runId ?? '', limitTurns),
     db.prepare(
       `SELECT id, scope, subject_id, category, content, observed_at, created_at, business_revision
        FROM memory_entries
@@ -249,6 +254,14 @@ export async function getTurnContext(
     .map((r) => {
       const authorId = r['author_user_id'] ? String(r['author_user_id']) : null;
       let text = String(r['content_text']);
+      if (r['author_kind'] === 'member') {
+        const status = r['origin_run_status'];
+        if (status === 'failed' || status === 'partial' || status === 'cancelled') {
+          text = `[Earlier ${status} request; history only, not automatically retried] ${text}`;
+        } else if (r['origin_executor_kind'] === 'command') {
+          text = `[Earlier command already routed; history only] ${text}`;
+        }
+      }
       if (r['author_kind'] === 'member' && authorId && authorId !== actorUserId) {
         const speaker = rosterNames.get(authorId);
         if (speaker) text = `${speaker}: ${text}`;

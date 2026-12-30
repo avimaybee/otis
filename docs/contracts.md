@@ -30,6 +30,7 @@ Public errors use the existing safe error envelope/status codes. Never serialize
 
 - A web message UUID is created once per Send. Delivery retries preserve author/workspace/chat, exact payload and question/media linkage; payload reuse with different content conflicts.
 - Telegram deduplication includes installation and update identity, not display name.
+- Telegram assistant replies use literal text and native UTF-16 entities derived from Markdown; command/admin text remains literal. Ordered parts carry independent bounded entities, and explicit entity rejection can retry with plaintext including the original link targets. Unknown send outcomes are never retried. Empty draft text is a Thinking placeholder, not a clear operation; teardown stops publishing instead.
 - Run, step and action identify logical work; attempt/fence identify current execution authority.
 - Business sequence orders committed workspace events; activity cursor orders committed chat activity. Random UUID/time equality cannot define that order.
 - Events keep versioned payload, actor/channel/source and stated/inferred provenance. Exactly one valid member-message/system-job source is attributable.

@@ -17,7 +17,7 @@
  * original sender cannot overwrite that transition.
  */
 
-import { replyMarkupForPart, splitTelegramText, type TelegramReplyMarkup } from '@otis/channels';
+import { replyMarkupForPart, splitTelegramText, splitTelegramMarkdown, type TelegramReplyMarkup, type TelegramTextEntity } from '@otis/channels';
 
 export const TELEGRAM_API_BASE = 'https://api.telegram.org';
 export const TELEGRAM_SEND_TIMEOUT_MS = 10_000;
@@ -47,6 +47,10 @@ export interface TelegramDeliveryPayload {
   previous_part_id: string | null;
   clarification_id: string | null;
   text: string;
+  /** Optional UTF-16 entities; older persisted plain-text rows remain valid. */
+  entities?: TelegramTextEntity[];
+  /** Rendered plaintext retry, including inline link destinations. */
+  fallback_text?: string;
   /** Recorded Bot API message ID after a successful send (for reply routing). */
   telegram_message_id?: number | null;
   /**
@@ -299,9 +303,12 @@ export function buildTelegramDeliveryStatements(
   db: D1Database,
   input: TelegramDeliveryInput & { target: TelegramDeliveryTarget },
 ): D1PreparedStatement[] {
-  const parts = splitTelegramText(input.text);
+  // Commands, delivery notices and admin text may contain literal symbols.
+  // Render assistant-generated conversational answers, questions and briefs.
+  const rich = input.kind === 'final' || input.kind === 'question' || input.kind === 'brief';
+  const parts = rich ? splitTelegramMarkdown(input.text) : splitTelegramText(input.text).map(text => ({ text, entities: [], fallbackText: undefined }));
   const now = new Date().toISOString();
-  return parts.map((text, partIndex) => {
+  return parts.map(({ text, entities, fallbackText }, partIndex) => {
     const id = `tgdl_${input.sourceMessageId}_${input.kind}_${input.key}_${partIndex}`;
     const previousPartId = partIndex === 0 ? null : `tgdl_${input.sourceMessageId}_${input.kind}_${input.key}_${partIndex - 1}`;
     const isFinalPart = partIndex === parts.length - 1;
@@ -324,6 +331,8 @@ export function buildTelegramDeliveryStatements(
       brief_id: input.briefId ?? null,
       reminder_id: input.reminderId ?? null,
       text,
+      ...(entities.length ? { entities } : {}),
+      ...(fallbackText ? { fallback_text: fallbackText } : {}),
       telegram_message_id: null,
       reply_markup: isFinalPart && input.replyMarkup ? input.replyMarkup : null,
     };
@@ -356,6 +365,7 @@ export interface TelegramSendResult {
   retryable?: boolean;
   retryAfterSeconds?: number;
   terminal?: boolean;
+  formatRejected?: boolean;
   reason?: string;
 }
 
@@ -371,6 +381,7 @@ export async function sendTelegramText(
   replyMarkup: TelegramReplyMarkup | undefined,
   fetchFn: TelegramSendFetch = fetch,
   timeoutMs = TELEGRAM_SEND_TIMEOUT_MS,
+  entities?: TelegramTextEntity[],
 ): Promise<TelegramSendResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -382,6 +393,7 @@ export async function sendTelegramText(
       body: JSON.stringify({
         chat_id: telegramChatId,
         text,
+        ...(entities?.length ? { entities } : {}),
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       }),
     });
@@ -435,6 +447,11 @@ export async function sendTelegramText(
         ? Math.max(1, Math.floor(parsed.parameters.retry_after))
         : 1;
       return { ok: false, retryable: true, retryAfterSeconds: retryAfter, reason: sanitizeReason(`Telegram flood control (${description})`) };
+    }
+    // An explicit 400 entity error proves that *nothing* was sent. Only
+    // that rejection may enqueue a plaintext retry (never an unknown result).
+    if (errorCode === 400 && entities?.length && /can't parse entities|cannot parse entities|could not parse entities|entity[_ ]bounds|entity (?:offset|length)|invalid (?:message )?entities/i.test(description)) {
+      return { ok: false, formatRejected: true, reason: 'Telegram rejected message entities' };
     }
     if (errorCode === 400 || errorCode === 403) {
       return { ok: false, terminal: true, reason: sanitizeReason(`Telegram rejected (${errorCode}): ${description}`) };
@@ -834,13 +851,13 @@ export function draftIdForRun(runId: string): number {
     hash ^= runId.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
   }
-  return (hash >>> 1) % 0x7fffffff;
+  return (hash >>> 1) % 0x7fffffff || 1;
 }
 
 /**
  * Best-effort private-chat draft preview via sendMessageDraft. Never throws
  * and never affects durable delivery: a failed draft is simply absent, which
- * is today's behavior. Plain text only; formatting decisions stay out.
+ * is today's behavior. The bounded draft uses native entities, never parse_mode.
  */
 export async function sendTelegramMessageDraft(
   botToken: string,
@@ -849,10 +866,23 @@ export async function sendTelegramMessageDraft(
   text: string,
   fetchFn: TelegramSendFetch = fetch,
   timeoutMs = 5000,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  // Telegram interprets empty text as a new Thinking placeholder, not clear.
+  if (!text.trim() || signal?.aborted) return false;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, timeoutMs);
   try {
+    // Bound incoming preview work before parsing (don't split the entire
+    // streamed answer repeatedly). Never cut a surrogate pair.
+    const boundary = text.charCodeAt(TELEGRAM_DRAFT_TEXT_LIMIT - 1);
+    const end = text.length > TELEGRAM_DRAFT_TEXT_LIMIT && boundary >= 0xd800 && boundary <= 0xdbff
+      ? TELEGRAM_DRAFT_TEXT_LIMIT - 1 : TELEGRAM_DRAFT_TEXT_LIMIT;
+    const bounded = text.slice(0,end);
+    const part = splitTelegramMarkdown(bounded, TELEGRAM_DRAFT_TEXT_LIMIT)[0]!;
+    if (!part.text.trim()) return false;
     const response = await fetchFn(`${TELEGRAM_API_BASE}/bot${botToken}/sendMessageDraft`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -860,7 +890,8 @@ export async function sendTelegramMessageDraft(
       body: JSON.stringify({
         chat_id: telegramChatId,
         draft_id: draftId,
-        text: text.slice(0, TELEGRAM_DRAFT_TEXT_LIMIT),
+        text: part.text,
+        ...(part.entities.length ? { entities: part.entities } : {}),
       }),
     });
     return response.ok;
@@ -868,13 +899,14 @@ export async function sendTelegramMessageDraft(
     return false;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
 }
 
 export interface TelegramDraftPreview {
   /** Feeds full round text; internally coalesced to at most one send per window. */
   update: (roundIndex: number, roundText: string) => void;
-  /** Stops previewing; best-effort clears the draft so nothing stale lingers. */
+  /** Stop publishing; do not create a new empty Thinking placeholder. */
   stop: () => Promise<void>;
 }
 
@@ -907,6 +939,7 @@ export function createTelegramDraftPreview(params: {
   let lastSentAt = 0;
   let lastSentText: string | null = null;
   let stopped = false;
+  let inFlight: AbortController | null = null;
 
   const joined = (): string =>
     [...rounds.keys()].sort((left, right) => left - right).map((round) => rounds.get(round) ?? '').join('');
@@ -916,18 +949,22 @@ export function createTelegramDraftPreview(params: {
       if (stopped) return;
       rounds.set(roundIndex, roundText);
       const full = joined();
-      if (full === lastSentText) return;
+      if (!full.trim() || full === lastSentText) return;
       if (now() - lastSentAt < windowMs) return;
       lastSentAt = now();
       lastSentText = full;
-      void sendTelegramMessageDraft(params.botToken, params.telegramChatId, draftId, full, fetchFn);
+      inFlight?.abort();
+      inFlight = new AbortController();
+      void sendTelegramMessageDraft(params.botToken, params.telegramChatId, draftId, full, fetchFn, 5000, inFlight.signal);
     },
     stop: async () => {
       stopped = true;
       rounds.clear();
-      // Best-effort clear so a stale preview never outlives the turn. An
-      // endpoint that rejects empty drafts just keeps today's behavior.
-      await sendTelegramMessageDraft(params.botToken, params.telegramChatId, draftId, '', fetchFn).catch(() => false);
+      // Telegram expires drafts itself and the committed final is sent by
+      // the durable outbox. Empty text would instead start a fresh Thinking
+      // placeholder, including on each slice exit.
+      inFlight?.abort();
+      inFlight = null;
     },
   };
 }
@@ -1267,6 +1304,8 @@ export async function deliverTelegramOutbox(
       payload.text,
       payload.reply_markup ?? replyMarkupForPart(payload.kind === 'question', payload.part_index === payload.part_count - 1),
       options.fetchFn,
+      TELEGRAM_SEND_TIMEOUT_MS,
+      payload.entities,
     );
     // Result timestamps come from AFTER the send returned: a slow request
     // must never backdate its own retry deadline or recorded outcome.
@@ -1294,7 +1333,17 @@ export async function deliverTelegramOutbox(
       // rather than resurrecting a settled row.
       continue;
     }
-    if (sent.terminal) {
+    if (sent.formatRejected && payload.entities?.length && attempts < maxAttempts) {
+      // A verified explicit entity rejection, unlike a timeout, can safely
+      // retry using the same rendered text without entities.
+      // Keep flood pacing and the existing durable claim/attempt budget.
+      const retryAt = new Date(new Date(resultAt).getTime() + TELEGRAM_SEND_PACING_MS).toISOString();
+      const fallback = { ...payload, text: payload.fallback_text ?? payload.text, entities: undefined, fallback_text: undefined };
+      await db.prepare(`UPDATE outbox SET status = 'pending', payload_json = ?, last_error = ?, next_retry_at = ?, updated_at = ? WHERE id = ? AND status = 'sending' AND claimed_by = ?`)
+        .bind(JSON.stringify(fallback), sent.reason ?? 'Formatting rejected', retryAt, resultAt, id, claimId).run();
+      continue;
+    }
+    if (sent.terminal || sent.formatRejected) {
       await db
         .prepare(`UPDATE outbox SET status = 'failed_known', last_error = ?, updated_at = ? WHERE id = ? AND status = 'sending' AND claimed_by = ?`)
         .bind(sent.reason ?? 'rejected', clock(), id, claimId)
