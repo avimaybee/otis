@@ -14,6 +14,7 @@ import type { ProviderName } from '@otis/contracts';
 /** Fixed provider origins. Adapters never accept a caller-supplied base URL. */
 export const GEMINI_ORIGIN = 'https://generativelanguage.googleapis.com';
 export const OPENCODE_GO_ORIGIN = 'https://opencode.ai/zen/go';
+export const GO_NATIVE_RESPONSES_URL = 'https://opencode.ai/inference/go/openai/v1/responses';
 
 /** Distinctive client identification required by OpenCode Go. */
 export const OTIS_USER_AGENT = 'otis/0.1.0';

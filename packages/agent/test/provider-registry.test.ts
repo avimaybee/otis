@@ -10,7 +10,7 @@ import {
 } from '../src/providers/registry.js';
 
 describe('operator model registry', () => {
-  it('ships exactly the seven operator-selected models, with evidenced capabilities published for proven models', () => {
+  it('ships exactly the operator-selected models, with evidenced capabilities published for proven models', () => {
     expect(PRODUCTION_REGISTRY.version).toBe(1);
     expect(PRODUCTION_REGISTRY.entries.map((entry) => entry.commandKey)).toEqual([
       'gemini-3.5-flash-lite',
@@ -18,6 +18,7 @@ describe('operator model registry', () => {
       'gemini-3.1-flash-lite',
       'mimo-25',
       'mimo-26-pro',
+      'muse-ember-1.1',
       'muse-12',
       'muse-13',
       'deepseek-v4.1-flash',
@@ -33,12 +34,12 @@ describe('operator model registry', () => {
     };
     for (const entry of PRODUCTION_REGISTRY.entries) {
       expect(entry.approved).toBe(true);
-      expect(entry.lifecycle).toBe('active');
+      expect(entry.lifecycle).toBe(['muse-12', 'muse-13'].includes(entry.commandKey) ? 'retired' : 'active');
       expect(entry.endpointUrl.startsWith('https://')).toBe(true);
       // Audio capability reflects native support on Gemini models; OpenCode Go models are unsupported; unverified preview is unverified
       if (entry.commandKey === 'gemini-3.5-flash-lite' || entry.commandKey === 'gemini-3.1-flash-lite') {
         expect(entry.capabilities.audio).toBe('supported');
-      } else if (entry.commandKey === 'gemini-preview-unverified') {
+      } else if (entry.commandKey === 'gemini-preview-unverified' || entry.commandKey === 'muse-ember-1.1') {
         expect(entry.capabilities.audio).toBe('unverified');
       } else {
         expect(entry.capabilities.audio).toBe('unsupported');
@@ -60,6 +61,9 @@ describe('operator model registry', () => {
         expect(entry.verifiedAt).toBeNull();
       }
     }
+    // Catalog capability is not evidence that this workspace/adapter works.
+    expect(() => resolveCommandKey(PRODUCTION_REGISTRY, 'muse-ember-1.1', { credentialStatus: 'available' }))
+      .toThrow(/not verified/);
     const ids = PRODUCTION_REGISTRY.entries.map((entry) => entry.modelId);
     expect(ids).toContain('gemini-3.5-flash-lite');
     expect(ids).toContain('mimo-v2.5');
@@ -71,16 +75,16 @@ describe('operator model registry', () => {
     expect(ids).not.toContain('gpt-6-luna');
   });
 
-  it('keeps the surviving 2026-10-03 Go addition verbatim on the documented endpoint shape', () => {
+  it('identifies the current DeepSeek 1214 alias without changing its command key or previously verified route', () => {
     const byKey = new Map(PRODUCTION_REGISTRY.entries.map((entry) => [entry.commandKey, entry]));
     const deepseek = byKey.get('deepseek-v4.1-flash')!;
-    expect(deepseek.displayName).toBe('DeepSeek V4.1 Flash');
+    expect(deepseek.displayName).toBe('DeepSeek V4.1 Flash 1214');
     expect(deepseek.provider).toBe('opencode_go');
     expect(deepseek.endpointFamily).toBe('go-chat-completions');
     expect(deepseek.endpointUrl).toBe('https://opencode.ai/zen/go/v1/chat/completions');
     expect(deepseek.trainingUse).toContain('Not used for training');
     expect(deepseek.dataRetention).toContain('0 days');
-    expect(deepseek.dataRetention).toContain('2026-10-31');
+    expect(deepseek.dataRetention).toContain('2026-12-31');
 
     // DeepSeek thinking is evidenced low/high/max: provider default no longer applies.
     expect(deepseek.capabilities.audio).toBe('unsupported');
@@ -137,7 +141,8 @@ describe('operator model registry', () => {
     for (const entry of PRODUCTION_REGISTRY.entries) {
       expect(
         entry.endpointUrl.startsWith('https://generativelanguage.googleapis.com') ||
-          entry.endpointUrl.startsWith('https://opencode.ai/zen/go'),
+          entry.endpointUrl.startsWith('https://opencode.ai/zen/go') ||
+          entry.endpointUrl === 'https://opencode.ai/inference/go/openai/v1/responses',
       ).toBe(true);
     }
   });
@@ -174,13 +179,10 @@ describe('operator model registry', () => {
     expect(resolveCommandKey(PRODUCTION_REGISTRY, 'deepseek-v4.1-flash', { credentialStatus: 'available' }).modelId).toBe(
       'deepseek-v4.1-flash',
     );
-    // Muse entries enabled 2026-10-03 after a fresh passing smoke.
-    expect(resolveCommandKey(PRODUCTION_REGISTRY, 'muse-12', { credentialStatus: 'available' }).modelId).toBe(
-      'muse-spark-1.2-contributor',
-    );
-    expect(resolveCommandKey(PRODUCTION_REGISTRY, 'muse-13', { credentialStatus: 'available' }).modelId).toBe(
-      'muse-spark-1.3-contributor',
-    );
+    // Historical smoke stays evidence only; the provider removed both IDs.
+    for (const key of ['muse-12', 'muse-13']) {
+      expect(() => resolveCommandKey(PRODUCTION_REGISTRY, key, { credentialStatus: 'available' })).toThrowError(/retired/);
+    }
   });
 
   it('rejects duplicate command keys at registry construction', () => {
@@ -189,15 +191,13 @@ describe('operator model registry', () => {
   });
 
   it('lists evidenced entries backed by available credentials in PRODUCTION_REGISTRY', () => {
-    // Both credentials available: lists exactly the 7 proven models
+    // Both credentials available: lists exactly the 5 active, proven models
     const allAvailable = listAvailableModels(PRODUCTION_REGISTRY, { gemini: 'available', opencode_go: 'available' });
     expect(allAvailable.map((m) => m.commandKey)).toEqual([
       'gemini-3.5-flash-lite',
       'gemini-3.1-flash-lite',
       'mimo-25',
       'mimo-26-pro',
-      'muse-12',
-      'muse-13',
       'deepseek-v4.1-flash',
     ]);
 
@@ -205,13 +205,11 @@ describe('operator model registry', () => {
     const geminiOnly = listAvailableModels(PRODUCTION_REGISTRY, { gemini: 'available', opencode_go: 'unverified' });
     expect(geminiOnly.map((m) => m.commandKey)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
 
-    // Only OpenCode Go available: lists 5
+    // Only OpenCode Go available: lists 3
     const goOnly = listAvailableModels(PRODUCTION_REGISTRY, { gemini: 'unverified', opencode_go: 'available' });
     expect(goOnly.map((m) => m.commandKey)).toEqual([
       'mimo-25',
       'mimo-26-pro',
-      'muse-12',
-      'muse-13',
       'deepseek-v4.1-flash',
     ]);
 

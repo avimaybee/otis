@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { SELF, env } from 'cloudflare:test';
+// @ts-expect-error Vite raw SQL import
+import emberMigration from '../../../migrations/0036_default_muse_ember.sql?raw';
+import { applyMigrationSql } from './migrations.js';
 // @ts-expect-error vite raw import
 import migration0001Sql from '../../../migrations/0001_identity.sql?raw';
 // @ts-expect-error vite raw import
@@ -580,7 +583,7 @@ describe('Worker Lifecycle, Settings & Credentials Integration (workerd)', () =>
     expect(audit?.['scope']).toBe('member');
   });
 
-  it('bootstraps new workspaces with Muse Spark 1.3 as the default model', async () => {
+  it('bootstraps new workspaces with Muse Ember 1.1 as the default model', async () => {
     const bootstrapped = await bootstrapWorkspace(env.DB, {
       workspaceId: 'ws-lifecycle-default-a',
       workspaceName: 'Default Model A',
@@ -598,9 +601,24 @@ describe('Worker Lifecycle, Settings & Credentials Integration (workerd)', () =>
       const row = await env.DB.prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`)
         .bind(ws)
         .first<{ default_model: string | null }>();
-      expect(row?.default_model).toBe('muse-13');
+      expect(row?.default_model).toBe('muse-ember-1.1');
     }
     expect(bootstrapped.workspace.id).toBe('ws-lifecycle-default-a');
+  });
+
+  it('moves only legacy workspace defaults and safely repeats the Ember migration', async () => {
+    for (const [id, model] of [['ws-ember-legacy', 'muse-13'], ['ws-ember-choice', 'mimo-25'], ['ws-ember-null', null]] as const) {
+      await createWorkspace(env.DB, { name: id, ownerUserId: aviId, workspaceId: id });
+      await env.DB.prepare('UPDATE workspace_settings SET default_model = ? WHERE workspace_id = ?').bind(model, id).run();
+    }
+    await applyMigrationSql(env.DB, emberMigration);
+    await applyMigrationSql(env.DB, emberMigration);
+    const rows = await env.DB.prepare(
+      "SELECT workspace_id, default_model FROM workspace_settings WHERE workspace_id LIKE 'ws-ember-%' ORDER BY workspace_id",
+    ).all<{ workspace_id: string; default_model: string | null }>();
+    expect(rows.results.map((r) => [r.workspace_id, r.default_model])).toEqual([
+      ['ws-ember-choice', 'mimo-25'], ['ws-ember-legacy', 'muse-ember-1.1'], ['ws-ember-null', null],
+    ]);
   });
 
   it('stores the shared default model and isolates workspaces', async () => {    const initial = await SELF.fetch(`http://localhost/api/workspaces/${wsA}/settings`, {

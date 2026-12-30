@@ -2,6 +2,12 @@
 
 [Registry](../packages/agent/src/providers/registry.ts) owns offered model IDs, command keys, endpoint family, effort choices and modality evidence. Do not maintain a duplicate model matrix here. This is configuration/evidence guidance; [status](status.md) records outstanding acceptance.
 
+## Muse Ember 1.1 rollout
+
+New web and Telegram conversations use the same default command key. Migration 0036 changes only workspace defaults still set to Spark 1.3; it leaves chat overrides and accepted runs alone. [OpenCode Go's catalog](https://opencode.ai/inference/go/v1/models) lists the standard subscription model `muse-ember-1.1` on the native Responses endpoint (not the temporary free or contributor variant).
+
+**Do not promote this branch to production until the live smoke passes.** Ember's registry capabilities intentionally remain unverified. In a checkout with the designated Go credential, set `OTIS_SMOKE_PROVIDER=opencode_go` and `OTIS_SMOKE_MODEL=muse-ember-1.1` and run `pnpm smoke:providers`. This uses synthetic inputs only. Record the dated sanitized result, mark only text/tools/stream supported in the registry, and update its registry assertions before merging; keep optional capabilities unverified.
+
 ## Credentials
 
 [Provider service](../apps/worker/src/providers/service.ts) resolves optional encrypted workspace BYOK first and the matching Worker platform secret otherwise. Platform keys support default use without per-workspace setup. The identity credential service owns encryption/replacement/status guards; raw keys never return to the client or enter prompts/logs/exports.

@@ -11,7 +11,7 @@ import type {
   AcceptMessageResponse,
   RecordsContext,
 } from '@otis/contracts';
-import { DOMAIN_BOUNDS, IMAGE_BOUNDS, DOCUMENT_BOUNDS, STEERING_BOUNDS, validateRecordsContext } from '@otis/contracts';
+import { DEFAULT_CHAT_MODEL, DOMAIN_BOUNDS, IMAGE_BOUNDS, DOCUMENT_BOUNDS, STEERING_BOUNDS, validateRecordsContext } from '@otis/contracts';
 import { sha256 } from '@otis/identity';
 import { dirtyRetrievalSourceStatement } from '../retrieval/index.js';
 import { PRODUCTION_REGISTRY } from '@otis/agent';
@@ -242,9 +242,9 @@ export async function resolveThinkingSnapshot(
       thinking_override_json: string | null;
     }>();
 
-  let effectiveModelKey = chatRow?.model_override ?? chatRow?.default_model ?? 'muse-13';
+  let effectiveModelKey = chatRow?.model_override ?? chatRow?.default_model ?? DEFAULT_CHAT_MODEL;
   if (params.command && 'modelOverride' in params.command) {
-    effectiveModelKey = params.command.modelOverride ?? chatRow?.default_model ?? 'muse-13';
+    effectiveModelKey = params.command.modelOverride ?? chatRow?.default_model ?? DEFAULT_CHAT_MODEL;
   }
 
   let effectiveThinkingOverride: { model_key: string; choice_id: string } | null = null;
@@ -972,7 +972,7 @@ export async function acceptWebMessage(
         .prepare(
           `INSERT INTO agent_runs (id, workspace_id, chat_id, source_message_id, source_job_id, executor_kind, status, model_key, thinking_snapshot_json, created_at, updated_at)
            VALUES (?, ?, ?, ?, NULL, ?, ?,
-             (SELECT COALESCE(c.model_override, s.default_model, 'muse-13') FROM chats c
+             (SELECT COALESCE(c.model_override, s.default_model, '${DEFAULT_CHAT_MODEL}') FROM chats c
                LEFT JOIN workspace_settings s ON s.workspace_id = c.workspace_id WHERE c.id = ?), ?, ?, ?)`
         )
         .bind(runId, params.workspaceId, params.chatId, messageInId,

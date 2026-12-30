@@ -4,7 +4,7 @@
  */
 
 import type { User, Workspace, WorkspaceSummary } from '@otis/contracts';
-import { BUILT_IN_RECORDS_LISTS } from '@otis/contracts';
+import { DEFAULT_CHAT_MODEL, BUILT_IN_RECORDS_LISTS } from '@otis/contracts';
 
 /**
  * Retrieves a user by Firebase UID or creates a new user if not found.
@@ -181,9 +181,9 @@ export async function bootstrapWorkspace(
     db
       .prepare(
         `INSERT OR IGNORE INTO workspace_settings (workspace_id, default_model, created_at, updated_at)
-         VALUES (?, 'muse-13', ?, ?)`
+         VALUES (?, ?, ?, ?)`
       )
-      .bind(params.workspaceId, nowIso, nowIso),
+      .bind(params.workspaceId, DEFAULT_CHAT_MODEL, nowIso, nowIso),
   ]);
 
   return {
@@ -305,9 +305,9 @@ export async function createWorkspace(
     db
       .prepare(
         `INSERT INTO workspace_settings (workspace_id, default_model, created_at, updated_at)
-         VALUES (?, 'muse-13', ?, ?)`
+         VALUES (?, ?, ?, ?)`
       )
-      .bind(workspaceId, nowIso, nowIso),
+      .bind(workspaceId, DEFAULT_CHAT_MODEL, nowIso, nowIso),
     db
       .prepare(
         `INSERT INTO membership_audit (id, workspace_id, user_id, actor_user_id, action, occurred_at, details)

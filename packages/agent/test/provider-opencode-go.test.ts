@@ -6,6 +6,7 @@ import {
   OpenCodeGoAdapter,
   probeGoCredential,
 } from '../src/providers/opencode-go.js';
+import { PRODUCTION_REGISTRY } from '../src/providers/registry.js';
 import type { ProviderEvent, ServerContinuation } from '../src/providers/types.js';
 import { ProviderErrorException } from '../src/providers/types.js';
 import { baseInput, chunkedResponse, errorResponse, goChatModel, goResponsesModel, mockFetch } from './helpers.js';
@@ -190,7 +191,7 @@ describe('OpenCode Go chat completions adapter', () => {
         message: 'DUMMY_SECRET_MARKER bearer eyJhbGciOi https://opencode.ai/leak prompt: "private user prompt"',
       },
     };
-    for (const status of [401, 403, 404, 429, 500]) {
+    for (const status of [401, 403, 404, 410, 429, 500]) {
       const fetchFn = mockFetch(() => errorResponse(status, dummyUpstream));
       const events: ProviderEvent[] = [];
       for await (const event of chatAdapter(fetchFn).streamTurn(baseInput(goChatModel()))) events.push(event);
@@ -199,6 +200,9 @@ describe('OpenCode Go chat completions adapter', () => {
       expect(json).not.toContain('DUMMY_SECRET_MARKER');
       expect(json).not.toContain('https://opencode.ai/leak');
       expect(json).not.toContain('private user prompt');
+      if (status === 410) {
+        expect(events[0]).toMatchObject({ type: 'error', error: { code: 'unknown_model', retryable: false, status: 410 } });
+      }
     }
   });
 
@@ -586,6 +590,18 @@ describe('OpenCode Go chat completions adapter', () => {
 });
 
 describe('OpenCode Go responses adapter (mocked OpenAI Responses shape)', () => {
+  it('sends the exact Ember ID to the native Go Responses route without inheriting Spark effort', async () => {
+    const fetchFn = mockFetch(() => chunkedResponse([RESPONSES_STREAM]));
+    const entry = PRODUCTION_REGISTRY.entries.find((m) => m.commandKey === 'muse-ember-1.1')!;
+    const events: ProviderEvent[] = [];
+    for await (const event of responsesAdapter(fetchFn).streamTurn(baseInput(entry))) events.push(event);
+    expect(fetchFn.requests[0]?.url).toBe('https://opencode.ai/inference/go/openai/v1/responses');
+    expect(fetchFn.requests[0]?.body).toMatchObject({ model: 'muse-ember-1.1', stream: true });
+    expect(fetchFn.requests[0]?.body).not.toHaveProperty('reasoning');
+    expect(events).toContainEqual({ type: 'text_delta', text: 'Answer: ' });
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool_call_end', name: 'echo_fixture' }));
+  });
+
   it('decodes text, function calls, usage, and the response continuation', async () => {
     const fetchFn = mockFetch(() => chunkedResponse([RESPONSES_STREAM]));
     const events: ProviderEvent[] = [];

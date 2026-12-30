@@ -10,8 +10,9 @@
  * test entries.
  */
 
+import { DEFAULT_CHAT_MODEL } from '@otis/contracts';
 import type { ProviderName, ProviderStatus } from '@otis/contracts';
-import { GEMINI_ORIGIN, OPENCODE_GO_ORIGIN, type EndpointFamily, type ThinkingRequest, type VisionSupport } from './types.js';
+import { GEMINI_ORIGIN, GO_NATIVE_RESPONSES_URL, OPENCODE_GO_ORIGIN, type EndpointFamily, type ThinkingRequest, type VisionSupport } from './types.js';
 
 export type CapabilityState = 'unverified' | 'supported' | 'unsupported';
 export type ModelLifecycle = 'active' | 'retired';
@@ -110,6 +111,7 @@ function entry(
   dataRetention: string,
   overrides?: {
     capabilities?: Partial<ModelCapabilities>;
+    lifecycle?: ModelLifecycle;
     evidenceRef?: string | null;
     verifiedAt?: string | null;
   },
@@ -123,7 +125,7 @@ function entry(
     endpointFamily,
     endpointUrl,
     approved: true,
-    lifecycle: 'active',
+    lifecycle: overrides?.lifecycle ?? 'active',
     capabilities: {
       text: overrides?.capabilities?.text ?? 'unverified',
       tools: overrides?.capabilities?.tools ?? 'unverified',
@@ -301,6 +303,18 @@ export const PRODUCTION_REGISTRY: ModelRegistry = {
         verifiedAt: '2026-10-01',
       },
     ),
+    // Do not mark runtime capabilities supported until the exact Go endpoint
+    // passes the repository's live text, tool continuation and streaming smoke.
+    entry(
+      DEFAULT_CHAT_MODEL,
+      'Muse Ember 1.1',
+      'opencode_go',
+      'muse-ember-1.1',
+      'go-responses',
+      GO_NATIVE_RESPONSES_URL,
+      'Not used for training (OpenCode Go privacy)',
+      '30 days (OpenCode Go privacy)',
+    ),
     entry(
       'muse-12',
       'Muse Spark 1.2 Contributor',
@@ -311,6 +325,9 @@ export const PRODUCTION_REGISTRY: ModelRegistry = {
       'Submitted data may train future Meta models (Go privacy table, 2026-10-01)',
       'Not zero data retention (Go privacy table, 2026-10-01)',
       {
+        // Absent from Go’s public model catalog on 2026-12-30.
+        // Keep the historical descriptor, but never offer it for a new run.
+        lifecycle: 'retired',
         capabilities: {
           text: 'supported',
           tools: 'supported',
@@ -343,6 +360,9 @@ export const PRODUCTION_REGISTRY: ModelRegistry = {
       'Submitted data may train future Meta models (Go privacy table, 2026-10-01)',
       'Not zero data retention (Go privacy table, 2026-10-01)',
       {
+        // Absent from Go’s public model catalog on 2026-12-30.
+        // Keep the historical descriptor, but never offer it for a new run.
+        lifecycle: 'retired',
         capabilities: {
           text: 'supported',
           tools: 'supported',
@@ -368,13 +388,13 @@ export const PRODUCTION_REGISTRY: ModelRegistry = {
     ),
     entry(
       'deepseek-v4.1-flash',
-      'DeepSeek V4.1 Flash',
+      'DeepSeek V4.1 Flash 1214',
       'opencode_go',
       'deepseek-v4.1-flash',
       'go-chat-completions',
       `${OPENCODE_GO_ORIGIN}/v1/chat/completions`,
-      'Not used for training (Go privacy table, checked 2026-10-03)',
-      '0 days (Go privacy table, checked 2026-10-03; DeepSeek ZDR agreement valid through 2026-10-31)',
+      'Not used for training (Go privacy table, checked 2026-12-30)',
+      '0 days (Go privacy table, checked 2026-12-30; DeepSeek ZDR agreement valid through 2026-12-31)',
       {
         capabilities: {
           text: 'supported',
