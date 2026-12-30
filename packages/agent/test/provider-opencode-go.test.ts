@@ -6,6 +6,7 @@ import {
   OpenCodeGoAdapter,
   probeGoCredential,
 } from '../src/providers/opencode-go.js';
+import { PRODUCTION_REGISTRY } from '../src/providers/registry.js';
 import type { ProviderEvent, ServerContinuation } from '../src/providers/types.js';
 import { ProviderErrorException } from '../src/providers/types.js';
 import { baseInput, chunkedResponse, errorResponse, goChatModel, goResponsesModel, mockFetch } from './helpers.js';
@@ -586,6 +587,18 @@ describe('OpenCode Go chat completions adapter', () => {
 });
 
 describe('OpenCode Go responses adapter (mocked OpenAI Responses shape)', () => {
+  it('sends the exact Ember ID to the native Go Responses route without inheriting Spark effort', async () => {
+    const fetchFn = mockFetch(() => chunkedResponse([RESPONSES_STREAM]));
+    const entry = PRODUCTION_REGISTRY.entries.find((m) => m.commandKey === 'muse-ember-1.1')!;
+    const events: ProviderEvent[] = [];
+    for await (const event of responsesAdapter(fetchFn).streamTurn(baseInput(entry))) events.push(event);
+    expect(fetchFn.requests[0]?.url).toBe('https://opencode.ai/inference/go/openai/v1/responses');
+    expect(fetchFn.requests[0]?.body).toMatchObject({ model: 'muse-ember-1.1', stream: true });
+    expect(fetchFn.requests[0]?.body).not.toHaveProperty('reasoning');
+    expect(events).toContainEqual({ type: 'text_delta', text: 'Answer: ' });
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool_call_end', name: 'echo_fixture' }));
+  });
+
   it('decodes text, function calls, usage, and the response continuation', async () => {
     const fetchFn = mockFetch(() => chunkedResponse([RESPONSES_STREAM]));
     const events: ProviderEvent[] = [];

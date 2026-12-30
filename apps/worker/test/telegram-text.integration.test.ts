@@ -560,6 +560,12 @@ describe('009A Telegram text loop (workerd + D1)', () => {
     const accepted = (await res.json()) as { status: string; run_id: string; workspace_id: string };
     expect(accepted.status).toBe('accepted');
     expect(accepted.workspace_id).toBe(WS);
+    const pinned = await env.DB.prepare('SELECT model_key, thinking_snapshot_json FROM agent_runs WHERE id = ?')
+      .bind(accepted.run_id).first<{ model_key: string; thinking_snapshot_json: string }>();
+    expect(pinned?.model_key).toBe('muse-ember-1.1');
+    expect(JSON.parse(pinned!.thinking_snapshot_json)).toMatchObject({
+      model_key: 'muse-ember-1.1', request: { kind: 'provider_default' },
+    });
     await Promise.all(waitUntils);
     expect(actorCalls).toContainEqual(expect.objectContaining({ action: 'dispatch', workspace_id: WS }));
     expect(queueMessages).toEqual([]);
@@ -950,6 +956,26 @@ describe('009A Telegram text loop (workerd + D1)', () => {
     expect(
       (await env.DB.prepare(`SELECT id FROM entities WHERE workspace_id = ? AND name = 'Undo Tail Probe'`).bind(WS).first()),
     ).toBeTruthy();
+  });
+
+  it('lists Go models with a platform key and no workspace BYOK, without exposing that key', async () => {
+    const platformKey = 'fixture-platform-key';
+    const request = new Request('http://localhost/api/inbound/telegram', {
+      method: 'POST',
+      headers: { 'x-telegram-bot-api-secret-token': 'test_webhook_secret_999', 'Content-Type': 'application/json' },
+      body: JSON.stringify(textUpdate(7499, 777002, '/model')),
+    });
+    const quietEnv = { ...env, OPENCODE_API_KEY: platformKey, DISPATCH_QUEUE: undefined, WORKSPACE_ACTOR: undefined } as typeof env;
+    const response = await handleTelegramWebhook(request, quietEnv, 'req-tg-model-list');
+    expect((await response.json() as { status: string }).status).toBe('accepted');
+    const result = await env.DB.prepare(
+      "SELECT payload_json FROM outbox WHERE destination = 'telegram' AND json_extract(payload_json, '$.source_message_id') = " +
+      "(SELECT id FROM messages_in WHERE external_id = 'test_bot:7499') AND json_extract(payload_json, '$.kind') = 'command'",
+    ).first<{ payload_json: string }>();
+    const text = (JSON.parse(result!.payload_json) as { text: string }).text;
+    expect(text).toContain('Available:');
+    expect(text).toContain('mimo-25');
+    expect(text).not.toContain(platformKey);
   });
 
   it('runs deterministic commands without the model and without web bubbles', async () => {

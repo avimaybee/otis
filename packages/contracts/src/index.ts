@@ -16,6 +16,9 @@ export * from './history.js';
 export * from './reminderRules.js';
 export * from './records.js';
 
+/** Shared command key for new conversations; explicit model selections take precedence. */
+export const DEFAULT_CHAT_MODEL = 'muse-ember-1.1' as const;
+
 // --- Base Result & Error Types ---
 
 export type ResultStatus =

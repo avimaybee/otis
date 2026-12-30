@@ -16,7 +16,7 @@ import type {
   ThinkingOptionDTO,
   TodayBriefItemDTO,
 } from '@otis/contracts';
-import { validateChatMessageRequest, VOICE_FORMATS } from '@otis/contracts';
+import { DEFAULT_CHAT_MODEL, validateChatMessageRequest, VOICE_FORMATS } from '@otis/contracts';
 import {
   findCommand,
   listCommands,
@@ -81,7 +81,7 @@ export async function handleListModels(
     .prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`)
     .bind(workspaceId)
     .first<{ default_model: string | null }>();
-  const defaultKey = settings?.default_model ?? 'muse-13';
+  const defaultKey = settings?.default_model ?? DEFAULT_CHAT_MODEL;
 
   let currentKey: string | null = null;
   let chatThinkingOverride: { model_key: string; choice_id: string } | null = null;
@@ -280,7 +280,7 @@ export async function executeCommand(
         .prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`)
         .bind(context.workspaceId)
         .first<{ default_model: string | null }>();
-      const defaultKey = settings?.default_model ?? 'muse-13';
+      const defaultKey = settings?.default_model ?? DEFAULT_CHAT_MODEL;
       const priorEffectiveModel = chat.model_override ?? defaultKey;
       const newEffectiveModel = key === 'default' ? defaultKey : key;
       const modelChanged = priorEffectiveModel !== newEffectiveModel;
@@ -333,7 +333,7 @@ export async function executeCommand(
         .prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`)
         .bind(context.workspaceId)
         .first<{ default_model: string | null }>();
-      const defaultKey = settings?.default_model ?? 'muse-13';
+      const defaultKey = settings?.default_model ?? DEFAULT_CHAT_MODEL;
       const effectiveKey = chat.model_override ?? defaultKey;
       const entry = PRODUCTION_REGISTRY.entries.find((e) => e.commandKey === effectiveKey);
       if (!entry) {
@@ -658,7 +658,7 @@ async function describeUsableDefault(context: CommandExecutionContext): Promise<
 }
 
 async function renderModelList(context: CommandExecutionContext, chat: Chat | null): Promise<string> {
-  const credentialStatuses = await workspaceCredentialStatuses(context.db, context.workspaceId);
+  const credentialStatuses = await workspaceCredentialStatuses(context.db, context.workspaceId, context.platformKeys);
   const settings = await context.db
     .prepare(`SELECT default_model FROM workspace_settings WHERE workspace_id = ?`)
     .bind(context.workspaceId)

@@ -9,7 +9,7 @@
  * one logical transcription receipt. No public URL and no key in logs.
  */
 
-import { VOICE_BOUNDS, type VoiceFormat } from '@otis/contracts';
+import { DEFAULT_CHAT_MODEL, VOICE_BOUNDS, type VoiceFormat } from '@otis/contracts';
 import { resolveModelForChat, resolveVoiceRouteForWorkspace, type PlatformKeys } from '../providers/service.js';
 import { resolveThinkingSnapshot } from '../inbox/repository.js';
 import { inspectAudioBytes, sniffAudioContainer } from './container.js';
@@ -270,7 +270,7 @@ export async function acceptTelegramVoiceMessage(
     params.db
       .prepare(
         `INSERT INTO agent_runs (id, workspace_id, chat_id, source_message_id, source_job_id, executor_kind, status, model_key, thinking_snapshot_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, NULL, 'agent', 'queued', (SELECT COALESCE(c.model_override, s.default_model, 'muse-13') FROM chats c LEFT JOIN workspace_settings s ON s.workspace_id = c.workspace_id WHERE c.id = ?), ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, NULL, 'agent', 'queued', (SELECT COALESCE(c.model_override, s.default_model, '${DEFAULT_CHAT_MODEL}') FROM chats c LEFT JOIN workspace_settings s ON s.workspace_id = c.workspace_id WHERE c.id = ?), ?, ?, ?)`,
       )
       .bind(runId, params.workspaceId, params.chatId, messageInId, params.chatId, thinkingSnapshotJson, params.nowIso, params.nowIso),
     params.db

@@ -10,7 +10,7 @@ import {
 } from '../src/providers/registry.js';
 
 describe('operator model registry', () => {
-  it('ships exactly the seven operator-selected models, with evidenced capabilities published for proven models', () => {
+  it('ships exactly the operator-selected models, with evidenced capabilities published for proven models', () => {
     expect(PRODUCTION_REGISTRY.version).toBe(1);
     expect(PRODUCTION_REGISTRY.entries.map((entry) => entry.commandKey)).toEqual([
       'gemini-3.5-flash-lite',
@@ -18,6 +18,7 @@ describe('operator model registry', () => {
       'gemini-3.1-flash-lite',
       'mimo-25',
       'mimo-26-pro',
+      'muse-ember-1.1',
       'muse-12',
       'muse-13',
       'deepseek-v4.1-flash',
@@ -38,7 +39,7 @@ describe('operator model registry', () => {
       // Audio capability reflects native support on Gemini models; OpenCode Go models are unsupported; unverified preview is unverified
       if (entry.commandKey === 'gemini-3.5-flash-lite' || entry.commandKey === 'gemini-3.1-flash-lite') {
         expect(entry.capabilities.audio).toBe('supported');
-      } else if (entry.commandKey === 'gemini-preview-unverified') {
+      } else if (entry.commandKey === 'gemini-preview-unverified' || entry.commandKey === 'muse-ember-1.1') {
         expect(entry.capabilities.audio).toBe('unverified');
       } else {
         expect(entry.capabilities.audio).toBe('unsupported');
@@ -60,6 +61,9 @@ describe('operator model registry', () => {
         expect(entry.verifiedAt).toBeNull();
       }
     }
+    // Catalog capability is not evidence that this workspace/adapter works.
+    expect(() => resolveCommandKey(PRODUCTION_REGISTRY, 'muse-ember-1.1', { credentialStatus: 'available' }))
+      .toThrow(/not verified/);
     const ids = PRODUCTION_REGISTRY.entries.map((entry) => entry.modelId);
     expect(ids).toContain('gemini-3.5-flash-lite');
     expect(ids).toContain('mimo-v2.5');
@@ -137,7 +141,8 @@ describe('operator model registry', () => {
     for (const entry of PRODUCTION_REGISTRY.entries) {
       expect(
         entry.endpointUrl.startsWith('https://generativelanguage.googleapis.com') ||
-          entry.endpointUrl.startsWith('https://opencode.ai/zen/go'),
+          entry.endpointUrl.startsWith('https://opencode.ai/zen/go') ||
+          entry.endpointUrl === 'https://opencode.ai/inference/go/openai/v1/responses',
       ).toBe(true);
     }
   });

@@ -20,6 +20,7 @@ import { parseSseStream } from './sse.js';
 import {
   MAX_TOOL_ARGUMENT_BYTES,
   OPENCODE_GO_ORIGIN,
+  GO_NATIVE_RESPONSES_URL,
   OTIS_USER_AGENT,
   assertVisionForImages,
   emptyUsage,
@@ -1647,7 +1648,10 @@ export class OpenCodeGoAdapter implements ProviderAdapter {
     }
     let response: Response;
     try {
-      response = await this.fetchFn(GO_RESPONSES_URL, {
+      // Use only fixed, allowlisted URLs. Keep the legacy route for existing
+      // models and the provider's current native route for new entries.
+      const url = input.model.endpointUrl === GO_NATIVE_RESPONSES_URL ? GO_NATIVE_RESPONSES_URL : GO_RESPONSES_URL;
+      response = await this.fetchFn(url, {
         method: 'POST',
         headers: baseHeaders(this.apiKey, input.sessionId),
         body: JSON.stringify(body),

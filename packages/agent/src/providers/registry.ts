@@ -10,8 +10,9 @@
  * test entries.
  */
 
+import { DEFAULT_CHAT_MODEL } from '@otis/contracts';
 import type { ProviderName, ProviderStatus } from '@otis/contracts';
-import { GEMINI_ORIGIN, OPENCODE_GO_ORIGIN, type EndpointFamily, type ThinkingRequest, type VisionSupport } from './types.js';
+import { GEMINI_ORIGIN, GO_NATIVE_RESPONSES_URL, OPENCODE_GO_ORIGIN, type EndpointFamily, type ThinkingRequest, type VisionSupport } from './types.js';
 
 export type CapabilityState = 'unverified' | 'supported' | 'unsupported';
 export type ModelLifecycle = 'active' | 'retired';
@@ -300,6 +301,18 @@ export const PRODUCTION_REGISTRY: ModelRegistry = {
         evidenceRef: 'docs/005-live-provider-evidence.md',
         verifiedAt: '2026-10-01',
       },
+    ),
+    // Do not mark runtime capabilities supported until the exact Go endpoint
+    // passes the repository's live text, tool continuation and streaming smoke.
+    entry(
+      DEFAULT_CHAT_MODEL,
+      'Muse Ember 1.1',
+      'opencode_go',
+      'muse-ember-1.1',
+      'go-responses',
+      GO_NATIVE_RESPONSES_URL,
+      'Not used for training (OpenCode Go privacy)',
+      '30 days (OpenCode Go privacy)',
     ),
     entry(
       'muse-12',
